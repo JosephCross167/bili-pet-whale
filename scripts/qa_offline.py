@@ -11,6 +11,8 @@ import tempfile
 from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 from bili import aliases, config, guard, mentions, mood, taste
 from bili.video import Video
@@ -24,8 +26,17 @@ def check(module: str, case: str, ok: bool, detail: str = "") -> None:
 
 
 def temp_cfg():
-    base = config.load()
     tmp = pathlib.Path(tempfile.mkdtemp(prefix="qa-"))
+    (tmp / "config.toml").write_text(
+        (config.ROOT / "config.toml").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    (tmp / "secrets.toml").write_text(
+        '[account]\nuid = 100001\nname = "test_pet"\n\n'
+        '[targets]\nadmin_uid = 200002\nreport_mail = "test@example.com"\n',
+        encoding="utf-8",
+    )
+    base = config.load(tmp)
     return dataclasses.replace(
         base, paths=dataclasses.replace(base.paths, state=tmp, logs=tmp, reports=tmp)
     )
@@ -148,3 +159,4 @@ for module, case, res in results:
 fails = [r for r in results if r[2].startswith("FAIL")]
 print("-" * 78)
 print(f"共 {len(results)} 项，失败 {len(fails)} 项")
+raise SystemExit(1 if fails else 0)

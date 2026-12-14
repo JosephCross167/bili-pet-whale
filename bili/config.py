@@ -514,7 +514,7 @@ def load(root: Path | None = None) -> Config:
 
     mode = _get(raw, "run.mode", str)
     if mode != "shadow":
-        raise ConfigError(f"run.mode={mode!r}：目前只实现了 shadow（只读、不发任何东西）")
+        raise ConfigError(f"run.mode={mode!r}：当前仅支持 'shadow' 配置值")
 
     tz = _get(raw, "run.timezone", str)
     try:

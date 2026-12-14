@@ -3,7 +3,7 @@
 
 $ErrorActionPreference = 'Stop'
 
-foreach ($task in @('BiliPet-Shadow', 'BiliPet-Boot')) {
+foreach ($task in @('BiliPet-Shadow', 'BiliPet-Boot', 'BiliPet-Watchdog')) {
     if (Get-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue) {
         Unregister-ScheduledTask -TaskName $task -Confirm:$false
         Write-Host "removed: $task"

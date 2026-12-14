@@ -8,7 +8,7 @@ name = ""
 
 
 [run]
-# shadow：只读 + 写日报，不发任何东西。P2 未实现，此处只接受 shadow
+# 兼容保留字段（写操作是否执行由命令行 --no-say 与护栏控制）
 mode = "shadow"
 timezone = "Asia/Shanghai"
 
