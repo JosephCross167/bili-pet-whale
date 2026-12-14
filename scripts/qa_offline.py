@@ -11,6 +11,8 @@ import tempfile
 from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 from bili import aliases, config, guard, mentions, mood, taste
 from bili.video import Video
