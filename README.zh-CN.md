@@ -15,7 +15,7 @@
 
 - **双层认知与执行架构**：平台协议与硬护栏（`bili/`）和模型决策/人格表达（`brain/`）严格隔离，所有不可逆写操作必须显式通过白名单、配额与 `confirm=True` 三重校验。
 - **混合接口与浏览器 DOM**：常规读请求与 WBI 签名走轻量 HTTP（自研 `bili/wbi.py`）；绕开“API 假成功/影子隐藏”的操作（顶层评论、真 `@` 提及、投币、评论删除、可选带图动态）走 Playwright 驱动系统 Edge，并自动降级视频流至 360P 省流量。
-- **行为真实感与节拍解耦**：主流程、评论节拍、楼中楼回复、`@` 通知处理、推荐流喂养（`bili/seed.py`）各自独立调度并带随机抖动；支持基于 2-gram 重合度的轻量级长期记忆检索（`bili/recall.py`）、克制静默机制（`bili/quiet.py`）与晚间第一人称日记随笔（`bili/diary.py`）。
+- **行为真实感、个性状态与节拍解耦**：主流程、评论节拍、楼中楼回复、`@` 通知处理、推荐流喂养（`bili/seed.py`）各自独立调度并带随机抖动；内置 2-gram 长期记忆检索（`bili/recall.py`）、克制静默机制（`bili/quiet.py`）、轻量个性状态层（`bili/personality.py`：48h 记仇/记恩小本本、生物钟状态、短期上头标签、安利反馈闭环与冷落重逢反应）以及方向轮换防复读日记（`bili/diary.py`）。
 - **常驻自愈与可观测性**：内置基于 `faulthandler` 的主循环卡死自检与堆栈转储、`watchdog.py` / `supervisor.py` 进程拉起、午/晚双时段日报邮件防重、以及离线/场景 QA 与一键自检工具（`scripts/selfcheck.py`）。
 
 ---
@@ -32,8 +32,8 @@ runner.py (调度 / Daemon 主循环 / 卡死看门狗 / 日报与邮件槽位)
 │   │                         # Edge Playwright DOM 自动化（评论/楼中楼/投币/删评/低码率真播）
 │   ├── dm.py / commands.py / mentions.py / at_mentions.py / replies.py
 │   │                         # 私信与 @ 指令解析、12h 幂等去重、批量 @ 二次确认草稿
-│   ├── diary.py / recall.py / quiet.py / mood.py / taste.py / seed.py
-│   │                         # 日记流水、2-gram 记忆检索、静默 outbox、情绪衰减、口味画像
+│   ├── diary.py / recall.py / quiet.py / personality.py / mood.py / taste.py / seed.py
+│   │                         # 日记流水、2-gram 记忆检索、静默 outbox、个性状态、情绪衰减、口味画像
 │   └── watchdog.py / supervisor.py
 │                             # 计划任务兜底与无管理员权限进程守护
 └── brain/                    # 纯推理与决策层（无状态/不直接触网）
@@ -126,7 +126,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\tail-log.ps1
 项目包含不依赖外部密钥或网络的单元测试与离线场景回归测试（CI 已接入 GitHub Actions，每次提交自动在 Ubuntu 与 Windows 上验证）：
 
 ```powershell
-# 单元测试（41 项，自动隔离临时配置与状态目录）
+# 单元测试（46 项，自动隔离临时配置与状态目录）
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 
 # 离线边界 QA（33 项）与复合风控/暂停场景 QA（12 项）

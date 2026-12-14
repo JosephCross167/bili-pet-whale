@@ -237,7 +237,7 @@ def _diary_from_round(
     stamp = datetime.now().timestamp()
     seen = [p.video.title for p in picks if getattr(p.video, "title", "")]
     if seen:
-        diary.record(cfg, "刷到：" + "、".join(t[:20] for t in seen[:4]), kind="watch", at=stamp)
+        diary.record(cfg, "刷到：" + "、".join(t[:35] for t in seen[:4]), kind="watch", at=stamp)
     for item in said[:5]:
         if not item.ok:
             continue

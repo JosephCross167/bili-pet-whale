@@ -168,14 +168,19 @@ def classify(cfg, video) -> dict:
 
 
 def self_score(cfg, video) -> float:
-    """它自己觉得多有意思（技术/科普/整活这类，在 state/self_taste.json 手工设的）。"""
+    """它自己觉得多有意思（技术/科普/整活这类，在 state/self_taste.json 手工设的 + 短期临时上头词）。"""
+    from bili import personality
     from bili.store import read_json
 
     data = read_json(cfg.paths.state / "self_taste.json", {}) or {}
     tokens = data.get("tokens") or {}
-    if not tokens:
-        return 0.0
     weights = {str(k).lower(): float(v) / 100.0 for k, v in tokens.items()}
+    obs = personality.active_obsession(cfg)
+    if obs and obs.get("tag"):
+        tag_key = str(obs["tag"]).lower()
+        weights[tag_key] = weights.get(tag_key, 0.0) + float(obs.get("weight") or 1.2) / 100.0
+    if not weights:
+        return 0.0
     mapping = aliases.load(cfg)
 
     hit = 0.0

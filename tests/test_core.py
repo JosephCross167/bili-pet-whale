@@ -16,7 +16,8 @@ from datetime import datetime
 from unittest import mock
 
 import runner
-from bili import actions, at_mentions, commands, config, diary, dm, guard, mentions, mood, quiet, quota, recall, voice
+from bili import actions, at_mentions, commands, config, diary, dm, guard, mentions, mood, personality, quiet, quota, recall, voice
+from bili.video import Video
 from brain import attitude
 from brain import profile as profile_mod
 
@@ -493,6 +494,54 @@ class TestVoiceMemoryAndQuiet(unittest.TestCase):
         self.assertIn("Python", seen_history[0])
         self.assertIn("昨晚忘记说晚安了", seen_history[0])
         self.assertEqual(quiet.pending(cfg, cfg.targets.admin_uid), [])
+
+
+class TestPersonalityAndDiaryRotation(unittest.TestCase):
+    def test_notes_extract_and_ttl(self):
+        cfg = temp_cfg()
+        added = personality.extract_user_notes(cfg, cfg.targets.admin_uid, "你是不是又胖了？", who="主人")
+        self.assertIn("grudge_fat", added)
+        hint = personality.pick_note_hint(cfg, chance=1.0, rng=random.Random(1))
+        self.assertIn("鲸脂", hint)
+        self.assertEqual(personality.active_notes(cfg, now=time.time() + 49 * 3600), [])
+
+    def test_circadian_hint_windows(self):
+        self.assertIn("清早", personality.circadian_hint(moment=datetime(2026, 12, 14, 7, 30)))
+        self.assertIn("午后", personality.circadian_hint(moment=datetime(2026, 12, 14, 14, 30)))
+        self.assertIn("晚", personality.circadian_hint(moment=datetime(2026, 12, 14, 23, 0)))
+        self.assertEqual(personality.circadian_hint(moment=datetime(2026, 12, 14, 19, 30)), "")
+
+    def test_obsession_promotes_and_boosts_self_score(self):
+        cfg = temp_cfg()
+        day1 = time.time() - 86400
+        day2 = time.time()
+        self.assertIsNone(personality.observe_tags(cfg, ["手工修复", "搞笑"], score=15, now=day1))
+        obs = personality.observe_tags(cfg, ["手工修复"], score=16, now=day2)
+        self.assertIsNotNone(obs)
+        self.assertEqual(obs["tag"], "手工修复")
+        v = Video(bvid="BV1xx411c7mD", title="t", tags=["手工修复"])
+        self.assertGreater(profile_mod.self_score(cfg, v), 0.0)
+
+    def test_share_feedback_and_reunion_one_shot(self):
+        cfg = temp_cfg()
+        uid = cfg.targets.admin_uid
+        personality.record_share(cfg, uid, "BV1xx411c7mD", "手工修复视频", ["手工修复"])
+        item, kind = personality.match_share_feedback(cfg, uid, "刚看了，不错")
+        self.assertEqual(kind, "pos")
+        self.assertEqual(item["bvid"], "BV1xx411c7mD")
+        self.assertEqual(personality.match_share_feedback(cfg, uid, "确实好看"), (None, ""))
+
+        cue = personality.check_reunion(cfg, uid, 4)
+        self.assertIn("4 天", cue)
+        self.assertEqual(personality.check_reunion(cfg, uid, 4), "")
+
+    def test_diary_direction_rotation(self):
+        cfg = temp_cfg()
+        diary._record_direction(cfg, "roast")
+        diary._record_direction(cfg, "cozy")
+        diary._record_direction(cfg, "whimsy")
+        key, _ = diary._pick_direction(cfg, random.Random(2), has_talk=True)
+        self.assertNotIn(key, ("roast", "cozy", "whimsy"))
 
 
 if __name__ == "__main__":

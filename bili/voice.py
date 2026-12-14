@@ -14,7 +14,7 @@ from dataclasses import dataclass
 
 from bili import (
     actions, coin_dom, comment_dom, commands, config as cfgmod,
-    context, guard, mentions, quiet, recall, replies, taste,
+    context, guard, mentions, mood, personality, quiet, recall, replies, taste,
 )
 from bili.client import BiliError, Client, RiskControl
 from bili.llm import Llm
@@ -147,6 +147,7 @@ def head(client: Client, cfg: cfgmod.Config, llm: Llm, digest, *, allow_chat: bo
     if not cfg.speak.enabled:
         return said
 
+    silence_days_before = guard.silence_days(cfg) if digest.from_whitelist else 0
     if digest.from_whitelist:
         guard.touch_interaction(cfg)  # 有人说话 = 不沉默
 
@@ -177,6 +178,32 @@ def head(client: Client, cfg: cfgmod.Config, llm: Llm, digest, *, allow_chat: bo
         had_missed = False
         if text is None:
             history = context.render(cfg, item.talker_id)
+            reunion_cue = personality.check_reunion(cfg, item.talker_id, silence_days_before)
+            if reunion_cue:
+                history = ((history or "") + f"\n（{reunion_cue}）").strip()
+            fb_share, fb_kind = personality.match_share_feedback(cfg, item.talker_id, item.text)
+            if fb_share:
+                if fb_kind == "pos":
+                    mood.apply(cfg, "share_praise", 4, f"安利被夸：{fb_share.get('title', '')[:16]}")
+                    personality.record_note(cfg, "share_win", f"{who}刚夸了我推的《{fb_share.get('title', '')[:20]}》，得意！")
+                    history = (
+                        (history or "")
+                        + f"\n（对方刚反馈喜欢你之前安利的《{fb_share.get('title', '')}》，顺势傲娇讨个夸！）"
+                    ).strip()
+                elif fb_kind == "neg":
+                    mood.apply(cfg, "share_miss", -2, f"安利没对味：{fb_share.get('title', '')[:16]}")
+                    history = (
+                        (history or "")
+                        + f"\n（对方觉得你之前推的《{fb_share.get('title', '')}》不太对味，小嘴硬找补半句再记下口味）"
+                    ).strip()
+            note_cue = personality.pick_note_hint(cfg, chance=0.35)
+            if note_cue:
+                history = ((history or "") + f"\n（{note_cue}）").strip()
+            obs_cue = personality.obsession_hint(cfg)
+            if obs_cue and random.random() < 0.25:
+                history = ((history or "") + f"\n（{obs_cue}）").strip()
+            personality.extract_user_notes(cfg, item.talker_id, item.text, who=who)
+
             missed = quiet.pending(cfg, item.talker_id, limit=1)
             if missed:
                 old_missed = str(missed[-1].get("text") or "")[:40]
@@ -268,6 +295,7 @@ def tail(client: Client, cfg: cfgmod.Config, llm: Llm, picks) -> list[Said]:
 
     share_video = videos[0]
     score, why = score_mod.quality(llm, cfg, share_video)
+    personality.observe_tags(cfg, share_video.tags, score=score)
     if score < cfg.speak.min_share_score:
         log.info("分享打分 %s/%s 不及格，这轮不分享：%s", score, 20, why)
         return said
@@ -283,6 +311,7 @@ def tail(client: Client, cfg: cfgmod.Config, llm: Llm, picks) -> list[Said]:
                 actions.send_dm(client, cfg, cfg.targets.admin_uid, text, confirm=True)
                 guard.bump(cfg, "dm")
                 guard.bump(cfg, "share_admin")
+                personality.record_share(cfg, cfg.targets.admin_uid, share_video.bvid, share_video.title, share_video.tags)
                 detail = f"匹配 {admin_match:.1f}" if admin_match is not None else ""
                 said.append(Said("dm", "主人", text, True, detail))
             except RiskControl:

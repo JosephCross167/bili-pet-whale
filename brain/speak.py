@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import random
 
-from bili import config as cfgmod
+from bili import config as cfgmod, personality
 from bili.llm import Llm, LlmError
 from bili.logs import get
 from bili.video import Video
@@ -84,6 +84,9 @@ def reply(
     ctx = f"你们刚才聊的（只看这几句，别扯别的）：\n{history}\n\n" if history else ""
     if transcript:
         ctx += f"它刚看了对方发来的视频，内容摘要如下（可以引用里面的具体内容）：\n{transcript[:800]}\n\n"
+    rhythm = personality.circadian_hint(cfg)
+    if rhythm:
+        ctx += f"当前生理状态：{rhythm}\n\n"
     return _soften(_ask(
         llm,
         cfg,
@@ -184,11 +187,13 @@ def bargain(llm: Llm, cfg: cfgmod.Config, *, who: str, reason: str, hint: str, t
 
 
 def chat(llm: Llm, cfg: cfgmod.Config, *, hour: int) -> str:
-    when = "中午" if hour < 15 else "晚上"
+    when = "早安" if hour < 11 else ("中午" if hour < 15 else "晚上")
+    rhythm = personality.circadian_hint(cfg)
+    rhythm_line = f"\n状态参考：{rhythm}" if rhythm else ""
     return _ask(
         llm,
         cfg,
-        f"现在是{when}，你刚跑完一轮，主动给主人发一条私信。20~40 字，不要提'运行''脚本''任务'。",
+        f"现在是{when}，你主动给主人发一条私信打个招呼。20~40 字，不要提'运行''脚本''任务'。{rhythm_line}",
         limit=60,
     )
 

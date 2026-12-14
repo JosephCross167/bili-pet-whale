@@ -15,7 +15,7 @@ Rather than acting as a bulk growth-hacking or auto-task script, `bili-pet-whale
 
 - **Decoupled Cognition & Execution**: Separates platform protocol, rate limits, and hard guardrails (`bili/`) from LLM reasoning, scoring, and persona rendering (`brain/`). Every irreversible write passes allowlist, quota, and explicit `confirm=True` checks.
 - **Hybrid HTTP + Playwright DOM Layer**: Uses lightweight HTTP requests with a custom WBI signer (`bili/wbi.py`) for read endpoints, while routing operations affected by API shadow-hiding or verification gates (top-level comments, real `@` mention nodes, coin gifting, comment deletion, optional image dynamics) through system Microsoft Edge via Playwright—with video playback downgraded to 360P to save bandwidth.
-- **Independent Pacing & Long-Term Memory**: Decouples main recommendation cycles, commenting intervals, sub-reply polling, `@` notification handling, and feed seeding (`bili/seed.py`) with randomized jitter. Includes zero-dependency 2-gram memory recall (`bili/recall.py`), bounded non-instant reply pacing (`bili/quiet.py`), and first-person daily diary posts (`bili/diary.py`).
+- **Independent Pacing, Personality & Long-Term Memory**: Decouples main recommendation cycles, commenting intervals, sub-reply polling, `@` notification handling, and feed seeding (`bili/seed.py`) with randomized jitter. Includes zero-dependency 2-gram memory recall (`bili/recall.py`), bounded non-instant reply pacing (`bili/quiet.py`), stateful personality cues (`bili/personality.py`: 48h episodic notes, circadian rhythm, short-term tag obsessions, share feedback loop, reunion reaction), and direction-rotated daily diary posts (`bili/diary.py`).
 - **Self-Healing Daemon & Observability**: Includes a `faulthandler`-backed hang detector that dumps stack traces before exit, `watchdog.py` / `supervisor.py` auto-restart wrappers, noon/night email slot deduplication, offline/scenario QA harnesses, and a single-command diagnostic script (`scripts/selfcheck.py`).
 
 ---
@@ -32,8 +32,8 @@ runner.py (Orchestrator / Daemon Loop / Hang Watchdog / Report & Mail Slots)
 │   │                         # Edge Playwright DOM automation (comments, sub-replies, coins, 360P watch)
 │   ├── dm.py / commands.py / mentions.py / at_mentions.py / replies.py
 │   │                         # DM & @ command routing, 12h dedupe, batch @ confirmation drafts
-│   ├── diary.py / recall.py / quiet.py / mood.py / taste.py / seed.py
-│   │                         # Diary logs, 2-gram recall, quiet outbox, mood decay, taste profiles
+│   ├── diary.py / recall.py / quiet.py / personality.py / mood.py / taste.py / seed.py
+│   │                         # Diary logs, 2-gram recall, quiet outbox, personality state, mood decay, taste profiles
 │   └── watchdog.py / supervisor.py
 │                             # Task Scheduler watchdog & non-admin process supervisor
 └── brain/                    # Stateless reasoning & text generation (no direct network I/O)
@@ -126,7 +126,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\tail-log.ps1
 The core unit tests and offline QA harnesses run in isolated temporary directories without requiring `secrets.toml` or network access, and are verified on both Ubuntu and Windows via GitHub Actions:
 
 ```powershell
-# Unit tests (41 cases)
+# Unit tests (46 cases)
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 
 # Offline boundary QA (33 checks) and compound guardrail/scenario QA (12 checks)
