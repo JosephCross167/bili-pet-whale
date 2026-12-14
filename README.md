@@ -1,206 +1,150 @@
 # bili-pet-whale
 
-一只住在 B 站账号里的赛博宠物：自己刷推荐流、按你的口味挑视频、会评论、会私信、会撒娇，也会拒绝你。
+[![Tests & Offline QA](https://github.com/JosephCross167/bili-pet-whale/actions/workflows/test.yml/badge.svg)](https://github.com/JosephCross167/bili-pet-whale/actions/workflows/test.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-**不是做号，是养宠物。**
+English | [简体中文](README.zh-CN.md)
 
-默认人格是一只爱吃白饭的小鲸鱼，但**人格、口味、行为阈值全部可改**——改完就是你的宠物。
+A stateful, daemonized Bilibili autonomous agent with deterministic safety guardrails, Playwright DOM automation, and lightweight long-term memory (Python + DeepSeek/OpenAI-compatible LLM).
 
----
-
-## 它能干什么
-
-| 能力 | 说明 |
-|---|---|
-| **看视频** | 每轮刷自己的推荐流 → 规则粗筛 → AI 细筛 → 打分 |
-| **分享** | 按你的口味匹配分挑视频私信给你；够分才发 |
-| **评论** | 走浏览器 DOM 发评论，可带 @、可同步动态 |
-| **互动** | 点赞 / 收藏 / 投币（只对它自己觉得有意思的） |
-| **私信** | 只回你一个人；支持指令（点赞、收藏、找视频、统计、传话） |
-| **回复** | 你回它的评论，它在楼中楼里回你 |
-| **@ 处理** | 你 @ 它，按私信标准聊；陌生人 @ 它，按陌生人规则（只回一次、只回问句） |
-| **指定 @ 某人** | 你下指令让它去某条视频下 @ 指定 UID，一次性、24 小时过期 |
-| **养推荐流** | 每天真播几条按口味搜来的视频，把推荐流拉回你的兴趣区 |
-| **情绪** | 0~100，会累会记仇，每天回归；低情绪时会拒绝或撒娇 |
-
-## 和同类项目比
-
-市面上的 B 站相关工具大致三类：
-
-1. **签到 / 任务脚本**：自动投币、养等级、刷每日任务
-2. **内容搬运 / 批量互动工具**：批量评论、批量点赞、引流
-3. **通用 AI 助手插件**：会话内调用，用完即止，没有长期状态
-
-这个项目不属于上面任何一种。它更像**养一只宠物**：有固定人格、有口味、有情绪，大部分时间什么都不做。
-
-| 维度 | 常见工具 | 这里 |
-|---|---|---|
-| 目标 | 涨粉、等级、效率 | 养一只有脾气的宠物 |
-| 行为 | 能自动化就自动化 | 骰子决定，多数时候不动 |
-| 人格 | 无，或模板话术 | persona + 情绪 + 会拒绝 |
-| 选内容 | 热度优先 | 按你的口味画像打分 |
-| 陌生人的处理方式 | 批量互动 | 只回问句，每天 ≤3 |
-| 额度 | 尽量打满 | 硬上限，特批也不破 |
-| 运行形态 | 一次性任务 | 常驻 + 崩溃自愈 + 日报 |
-| 出错 | 静默重试 | 明确记录，失败就放弃 |
-
-### 关于 DSH / 各类 AI 助手插件
-
-插件是**会话内的工具**：你打开对话它才存在，关掉就没了。
-
-这个项目是**常驻服务**：靠 Windows 计划任务或守护进程长期活着，自己维护状态（情绪、额度、已看过什么、和你说过什么），不需要你开着对话窗口。
-
-两者不冲突；你完全可以把它的日报喂给任何助手看。
+Rather than acting as a bulk growth-hacking or auto-task script, `bili-pet-whale` runs as a persistent single-account agent that maintains its own state across restarts—mood, taste profiles, daily/hourly quotas, seen-video windows, and episodic diary logs. The bundled [`persona.md`](persona.md) is just an example persona card; character voice, preferences, and behavioral thresholds are fully configurable.
 
 ---
 
-## 安全边界（结构性的，改配置也破不了）
+## Key Capabilities
 
-1. **单白名单**：私信 / @ 只认 `admin_uid` 一个人
-2. **两级额度**：日常预算 + 硬上限（特批也不破）
-3. **暂停 / 熔断**：暂停后不主动做任何事；一次 412 当天全停
-4. **去重**：同一条私信只执行一次；@ 授权一次性
-5. **不主动搭讪**：陌生人只回问句，每人每天 1 次、每天共 3 次
+- **Decoupled Cognition & Execution**: Separates platform protocol, rate limits, and hard guardrails (`bili/`) from LLM reasoning, scoring, and persona rendering (`brain/`). Every irreversible write passes allowlist, quota, and explicit `confirm=True` checks.
+- **Hybrid HTTP + Playwright DOM Layer**: Uses lightweight HTTP requests with a custom WBI signer (`bili/wbi.py`) for read endpoints, while routing operations affected by API shadow-hiding or verification gates (top-level comments, real `@` mention nodes, coin gifting, comment deletion, image dynamics) through system Microsoft Edge via Playwright—with video playback downgraded to 360P to save bandwidth.
+- **Independent Pacing & Long-Term Memory**: Decouples main recommendation cycles, commenting intervals, sub-reply polling, `@` notification handling, and feed seeding (`bili/seed.py`) with randomized jitter. Includes zero-dependency 2-gram memory recall (`bili/recall.py`), bounded non-instant reply pacing (`bili/quiet.py`), and first-person daily diary posts (`bili/diary.py`).
+- **Self-Healing Daemon & Observability**: Includes a `faulthandler`-backed hang detector that dumps stack traces before exit, `watchdog.py` / `supervisor.py` auto-restart wrappers, noon/night email slot deduplication, offline/scenario QA harnesses, and a single-command diagnostic script (`scripts/selfcheck.py`).
 
 ---
 
-## 你要改的四样东西
+## Architecture
 
-| 文件 | 是什么 | 不改会怎样 |
-|---|---|---|
-| `persona.md` | **人格**：说话风格、自称、脾气、口头禅 | 它会一直是一只爱吃白饭的小鲸鱼 |
-| `config.toml` | **行为阈值**：评论概率、每天上限、分享概率、静默天数 | 用默认值也能跑，但节奏是别人的 |
-| `state/self_taste.json` | **宠物自己的口味**：它觉得什么有意思（tag → 权重） | 没有它，它不会"自己喜欢"任何东西 |
-| 口味画像（`state/`） | **你的口味**：从你的收藏夹抽 tag 算权重 | 没有它，它不会挑给你的视频 |
-
-### 1. 人格 `persona.md`
-
-直接改文字就行。改完重启 daemon 生效。`scenarios.md` 是配套的对话样例，可以一起改。
-
-### 2. 行为 `config.toml`
-
-常改的几项：
-
-```toml
-[guard.daily_budget]      # 每天最多做几次
-comment = [0, 10]         # 评论 0~10 条
-dm      = [0, 30]         # 私信
-
-[taste]
-min_score_ours = 1.0      # 你的口味匹配到多少分才 @ 你
-min_score_self = 1.5      # 它自己多喜欢才互动
-
-[speak]
-comment_chance = 0.5      # 每轮发评论的概率（骰子）
-share_chance   = 0.55     # 每轮分享的概率
+```text
+runner.py (Orchestrator / Daemon Loop / Hang Watchdog / Report & Mail Slots)
+├── bili/                     # Platform I/O, guardrails, and persistent state
+│   ├── client.py / wbi.py    # HTTP session, pacing, WBI signing, 412/-352/-799 detection
+│   ├── guard.py / quota.py   # Two-tier budgets + hard limits, hourly caps, circuit breaker, pause
+│   ├── actions.py            # Single write gateway (allowlist + CSRF + confirm=True)
+│   ├── comment_dom.py / reply_dom.py / coin_dom.py / dyn_dom.py / watch_video.py
+│   │                         # Edge Playwright DOM automation (comments, sub-replies, coins, 360P watch)
+│   ├── dm.py / commands.py / mentions.py / at_mentions.py / replies.py
+│   │                         # DM & @ command routing, 12h dedupe, batch @ confirmation drafts
+│   ├── diary.py / recall.py / quiet.py / mood.py / taste.py / seed.py
+│   │                         # Diary logs, 2-gram recall, quiet outbox, mood decay, taste profiles
+│   └── watchdog.py / supervisor.py
+│                             # Task Scheduler watchdog & non-admin process supervisor
+└── brain/                    # Stateless reasoning & text generation (no direct network I/O)
+    ├── select.py / score.py / profile.py
+    │                         # Rule coarse filter → LLM fine filter → 0-20 scoring → taste classification
+    ├── intent.py / commands.py / attitude.py
+    │                         # Intent parsing, command schema validation, mood-based accept/bargain/refuse
+    └── comment.py / speak.py # Anti-template comment drafting & persona-driven responses
 ```
 
-### 3. 宠物自己的口味 `state/self_taste.json`
+---
 
-```json
-{
-  "tokens": {
-    "deepseek": 6.0,
-    "claude": 5.0,
-    "大肥鱼": 4.0,
-    "整活": 1.0
-  }
-}
-```
+## Safety Boundaries (Code-Level Invariants)
 
-权重是相对值，越大越喜欢。可以手写，也可以不建——没有这个文件，它就对什么都不特别上心。
+These constraints are enforced in `bili/actions.py`, `bili/guard.py`, and `bili/commands.py` and cannot be bypassed via prompt edits:
 
-### 4. 你的口味画像
+1. **Single-Admin Control Plane**: DM handling, command execution, message relay, and scheduled reports are strictly scoped to `admin_uid`. Stranger `@` replies are capped by per-day/per-user limits and question-only filters.
+2. **Two-Tier Quotas & Hourly Caps**: Autonomous actions draw from `[guard.daily_budget]`; admin-requested commands may bypass daily budgets but are always capped by `[guard.hard_limits]` and `[guard.hourly]`.
+3. **Circuit Breaker & Pause Gate**: Any `HTTP 412` or `-352` risk-control response trips the breaker and halts all write operations for the day. Pausing immediately suspends proactive speech and stranger interactions.
+4. **Injection & Anti-Spam Guards**: Message relays require verbatim presence in the source text or quotes and reject URLs. Batch `@` commands require explicit confirmation of a parsed preview draft, deduplicate `(bvid, uid)` pairs for 12 hours, and expire after 24 hours.
+5. **Secret Isolation**: `secrets.toml` is loaded exclusively by `bili/config.py`, and `bili/logs.py` redacts cookies, tokens, and API keys from log streams.
 
-从你的 B 站收藏夹学：
+---
+
+## Quick Start
+
+### Prerequisites
+- Windows 10/11 (scheduled task and supervisor scripts target Windows)
+- Python 3.11+ and Microsoft Edge
+- Bilibili account cookies (via QR login) and a DeepSeek (or OpenAI-compatible) API key
+
+### Setup
 
 ```powershell
-.\.venv\Scripts\python.exe scripts\build_taste.py
-```
-
-它会抽样收藏夹、取 tag、算权重，写到 `state/taste_<你的UID>.json`。
-**跑一次就够**，之后想更新再跑。
-
----
-
-## 必须补充的东西
-
-`secrets.toml`（复制 `secrets.example.toml` 改）。少一项就跑不起来，会明确告诉你缺什么：
-
-| 配置 | 从哪来 |
-|---|---|
-| `[account] uid` | 宠物号的 UID |
-| `[targets] admin_uid` | 你的 UID（唯一白名单） |
-| `[targets] report_mail` | 收日报的邮箱 |
-| `[llm] api_key` | DeepSeek API key |
-| `[mail] username/password` | 163 邮箱 + 授权码（不想要邮件可以只填前四项，`[mail].enabled=false`） |
-
-**`secrets.toml` 已被 `.gitignore` 忽略**，不会进仓库。
-
----
-
-## 两种部署方式
-
-### 方式 A：懒人部署（推荐，约 10 分钟）
-
-不想自己敲命令的话，把 [`PROMPT.md`](PROMPT.md) 里那段提示词**整段复制**给你的 AI 助手（DSH / Claude Code / Cursor 都行）。
-
-它会自动：装环境 → 问你 5 项配置 → 扫码登录 → 建你的口味画像 → 先 `--no-say` 试跑一场给你确认 → 再开常驻。
-
-你只需要回答几个问题、扫一次码。
-
-### 方式 B：手动部署
-
-见下面「快速开始」。适合想自己掌控每一步的人。
-
----
-
-## 快速开始（手动）
-
-```powershell
-# 1. 装环境
+# 1. Create a virtual environment and install dependencies (reuses system Edge)
 python -m venv .venv
 .\.venv\Scripts\pip.exe install -r requirements.txt
 .\.venv\Scripts\playwright.exe install msedge
 
-# 2. 填 secrets
+# 2. Configure credentials (secrets.toml is gitignored)
 copy secrets.example.toml secrets.toml
 notepad secrets.toml
 
-# 3. 登录宠物号（扫码）
+# 3. Authenticate via QR code and verify login state
 .\.venv\Scripts\python.exe -m bili.auth login
+.\.venv\Scripts\python.exe -m bili.auth check
 
-# 4. 学你的口味
+# 4. Build your taste profile from Bilibili favorites (saved under state/)
 .\.venv\Scripts\python.exe scripts\build_taste.py
 
-# 5. 试跑一场（不发任何东西）
+# 5. Dry-run a full cycle (no DMs or comments sent; writes daily report)
 .\.venv\Scripts\python.exe runner.py --force --no-say
 
-# 6. 正式常驻
+# 6. Start the persistent daemon
 .\.venv\Scripts\python.exe runner.py --daemon
 ```
 
-> 第一次跑建议用 `--no-say`，看完日报再开写操作。
+### Customization
 
-## 长期运行
+| Target | Purpose |
+|---|---|
+| [`persona.md`](persona.md) & [`scenarios.md`](scenarios.md) | System persona card and sample dialogue scenarios |
+| [`config.toml`](config.toml) | Budgets, probabilities, intervals, and scoring thresholds |
+| `state/self_taste.json` | Optional tag-weight map (`{"tokens": {"tag": weight}}`) for autonomous interests |
+
+> Prefer AI-assisted setup? Copy the prompt in [`PROMPT.md`](PROMPT.md) to your coding agent. Day-to-day commands are documented in [`使用手册.md`](使用手册.md).
+
+---
+
+## Daemon & Operations
 
 ```powershell
-# 注册开机自启（需要管理员权限）
+# Option A (Admin): Register boot startup + 10-minute Watchdog scheduled tasks
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install-task.ps1
+
+# Option B (Non-Admin): Place scripts\start-supervisor.vbs into shell:startup
+# Gracefully stop the running daemon:
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\stop-daemon.ps1
+
+# Tail UTF-8 logs / run full read-only diagnostics:
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\tail-log.ps1
+.\.venv\Scripts\python.exe scripts\selfcheck.py
 ```
 
-没有管理员权限时，用 `scripts\start-supervisor.vbs` 放进启动文件夹（每 5 分钟自检一次）。
+---
 
-## 已知限制
+## Testing & QA
 
-| 限制 | 说明 |
-|---|---|
-| 楼中楼对新评论无效 | B 站索引延迟，刚发的评论几分钟内定位不到；失败就不发 |
-| API 投币需人机验证 | 只能走浏览器点击，每次固定扣 2 枚 |
-| API 删除评论假成功 | `code:0` 但不删，只能用浏览器 DOM（`comment_dom.delete_comment`） |
-| AI 摘要覆盖约 50% | 一半视频读不到内容，只能靠标题 + 标签 |
-| 分区名常为空 | 用内置 tid→名称表兜底 |
+The core unit tests and offline QA harnesses run in isolated temporary directories without requiring `secrets.toml` or network access, and are verified on both Ubuntu and Windows via GitHub Actions:
+
+```powershell
+# Unit tests (38 cases)
+.\.venv\Scripts\python.exe -m unittest discover -s tests -v
+
+# Offline boundary QA (33 checks) and compound guardrail/scenario QA (12 checks)
+.\.venv\Scripts\python.exe scripts\qa_offline.py
+.\.venv\Scripts\python.exe scripts\qa_scenarios.py
+
+# (Optional) Live read-only API probe & end-to-end write QA (requires target BVID)
+.\.venv\Scripts\python.exe scripts\qa_online.py <BVID>
+.\.venv\Scripts\python.exe scripts\qa_write.py <BVID>
+```
+
+---
+
+## Known Platform Limitations
+
+- **Shadow-Hidden Comments**: Bilibili frequently shadow-hides initial top-level comments on newer accounts despite returning `code: 0`; `bili/watch.py` re-checks visibility and flags hidden entries in the daily report.
+- **Indexing Delay & DOM Deletion**: Freshly posted comments take minutes to index; sub-replies try the API first and fall back to DOM without spawning top-level spam, while top-level deletion runs through the browser DOM.
+- **Coin Verification Gates**: Direct API coin requests commonly return `-401` captcha challenges (`ga_data`), so coin gifting defaults to browser automation (`bili/coin_dom.py`).
 
 ## License
 
-MIT。人格随便改，改完就是你的宠物。
+[MIT](LICENSE)
