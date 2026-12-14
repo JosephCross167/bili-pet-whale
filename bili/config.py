@@ -114,6 +114,7 @@ class Seed:
     enabled: bool = True
     per_day: int = 3
     seconds: int = 25
+    seconds_max: int = 0
     interval_minutes: int = 240
 
 
@@ -449,6 +450,7 @@ def _parse_seed(raw: dict) -> Seed:
         enabled=_get(block, "enabled", bool, required=False, default=True),
         per_day=_get(block, "per_day", int, required=False, default=3),
         seconds=_get(block, "seconds", int, required=False, default=25),
+        seconds_max=_get(block, "seconds_max", int, required=False, default=0),
         interval_minutes=_get(block, "interval_minutes", int, required=False, default=240),
     )
 

@@ -1,18 +1,17 @@
-"""养推荐流：让宠物号"真的看"几条**画像里最像你们口味**的视频。
+"""养推荐流：让宠物号"真的看"几条画像里最像口味的视频。
 
 为什么不是按分区：分区是几百条视频混在一起，而 tag 就是「你喜欢的那件东西」。
-所以这里直接拿画像的 Top tag 去搜视频，挑高播放的，真播 25 秒。
+所以这里直接拿画像的 Top tag 去搜视频，挑高播放的，真播一段。
 
-为什么必须真播：只调接口拉列表不会改变推荐——B 站记的是观看行为。
-
-顺序上依赖画像：画像（tag）先跑完，这里才有有效的关键字。
+两个来源轮着喂（单账号模式）：
+- 管理员（admin）的口味画像 tag
+- 宠物号自己的口味 tag（state/self_taste.json）
 """
 
 from __future__ import annotations
 
 import random
 import time
-from collections import Counter
 
 from . import config as cfgmod
 from . import taste
@@ -22,8 +21,7 @@ from .store import atomic_write_json, read_json
 
 log = get("seed")
 
-TOP_TAGS = 8          # 每人取几个 tag 作为搜索词
-# 这些 tag 太泛，搜出来跟口味无关，直接跳过
+TOP_TAGS = 8          # 每个来源取几个 tag 作为搜索词
 GENERIC_TAGS = {
     "二次元", "可爱", "搞笑", "动画", "搞笑视频", "绘画", "剪辑",
     "日常", "生活", "吐槽", "游戏", "音乐", "手书",
@@ -58,12 +56,26 @@ def top_tags(cfg: cfgmod.Config, uid: int, limit: int = TOP_TAGS) -> list[str]:
     return picked
 
 
-def verify(client: Client, bvid: str, tag: str) -> bool:
-    """回头验一次：这条视频自己的 tag 里有没有目标 tag。
+def self_tags(cfg: cfgmod.Config, limit: int = TOP_TAGS) -> list[str]:
+    """它自己的口味（`state/self_taste.json` 的 tokens），格式跟画像里的 tokens 一样。"""
+    data = read_json(cfg.paths.state / "self_taste.json", {}) or {}
+    tokens = data.get("tokens") or {}
+    if not isinstance(tokens, dict):
+        return []
+    picked: list[str] = []
+    for tag, _ in sorted(tokens.items(), key=lambda kv: -float(kv[1] or 0)):
+        if not isinstance(tag, str) or tag.startswith("_") or tag == "version":
+            continue
+        if tag in GENERIC_TAGS or len(tag.strip()) <= 1:
+            continue
+        picked.append(tag)
+        if len(picked) >= limit:
+            break
+    return picked
 
-    搜索是模糊匹配（"百合"会搜到演员白百合，"祀"会匹配到"资料"），
-    所以必须用视频真实 tag 兜底。
-    """
+
+def verify(client: Client, bvid: str, tag: str) -> bool:
+    """回头验一次：这条视频自己的 tag 里有没有目标 tag。"""
     actual = {t.strip().lower() for t in taste.tags_of(client, bvid)}
     if not actual:
         return False
@@ -98,43 +110,75 @@ def search(client: Client, keyword: str, *, limit: int = PER_TAG_RESULTS) -> lis
     return out
 
 
+def _take(client: Client, tags: list[str], seen: dict, used: set[str], want: int, source: str) -> list[dict]:
+    """从一个来源的 tag 里挑 `want` 条（一个 tag 最多一条）。"""
+    out: list[dict] = []
+    pool = [t for t in tags if t]
+    random.shuffle(pool)
+    for tag in pool:
+        if len(out) >= want:
+            break
+        tried = 0
+        for item in search(client, tag):
+            if item["bvid"] in seen or item["bvid"] in used:
+                continue
+            if tried >= VERIFY_TRIES:
+                break
+            tried += 1
+            if verify(client, item["bvid"], tag):
+                used.add(item["bvid"])
+                out.append({**item, "source": source})
+                break
+    return out
+
+
+def _tags_of(cfg: cfgmod.Config, source: str) -> list[str]:
+    if source == "admin":
+        return top_tags(cfg, cfg.targets.admin_uid)
+    return self_tags(cfg)
+
+
+def _rotate(cfg: cfgmod.Config) -> list[str]:
+    """两个来源轮着来（admin / self），避免一直只喂同一边。"""
+    order = ["admin", "self"]
+    path = cfg.paths.state / "seed_cursor.json"
+    data = read_json(path, {}) or {}
+    i = int(data.get("i") or 0)
+    rotated = order[i % 2 :] + order[: i % 2]
+    atomic_write_json(path, {"i": (i + 1) % 2})
+    return rotated
+
+
 def pick(cfg: cfgmod.Config, client: Client, *, count: int = PER_DAY) -> list[dict]:
-    """从两个人的画像里各取几个 tag，搜视频，挑没看过的。"""
+    """轮流从管理员画像和宠物自身口味里取 tag 搜视频。"""
     seen = _load_seen(cfg)
-    pools: list[dict] = []
-
-    for uid in (cfg.targets.admin_uid,):
-        for tag in top_tags(cfg, uid):
-            tried = 0
-            for item in search(client, tag):
-                if item["bvid"] in seen:
-                    continue
-                if tried >= VERIFY_TRIES:
-                    break
-                tried += 1
-                if verify(client, item["bvid"], tag):
-                    pools.append(item)
-                    break
-
-    if not pools:
-        log.info("养推荐流：没有可用的候选（画像还没生成？）")
-        return []
-
-    random.shuffle(pools)
-    # 同一条视频可能被多个 tag 命中，按 bvid 去重
-    picked: list[dict] = []
     used: set[str] = set()
-    for item in pools:
-        if item["bvid"] in used:
-            continue
-        used.add(item["bvid"])
-        picked.append(item)
+    picked: list[dict] = []
+    sources = _rotate(cfg)
+    per_source = max(1, (count + len(sources) - 1) // len(sources))
+
+    for src in sources:
         if len(picked) >= count:
             break
+        tags = _tags_of(cfg, src)
+        if not tags:
+            continue
+        need = min(per_source, count - len(picked))
+        picked.extend(_take(client, tags, seen, used, need, src))
+
+    if not picked:
+        log.info("养推荐流：没有可用的候选（画像还没生成？）")
     return picked
 
 
-def run(cfg: cfgmod.Config, client: Client, *, count: int = PER_DAY, seconds: int = SECONDS) -> list[dict]:
+def run(
+    cfg: cfgmod.Config,
+    client: Client,
+    *,
+    count: int = PER_DAY,
+    seconds: int = SECONDS,
+    seconds_max: int = 0,
+) -> list[dict]:
     """真播几条，让推荐流记住。"""
     from bili import watch_video
 
@@ -145,13 +189,14 @@ def run(cfg: cfgmod.Config, client: Client, *, count: int = PER_DAY, seconds: in
     seen = _load_seen(cfg)
     done: list[dict] = []
     for video in videos:
-        result = watch_video.watch(cfg, video["bvid"], seconds=seconds)
+        dur = random.randint(seconds, max(seconds, seconds_max)) if seconds_max > seconds else seconds
+        result = watch_video.watch(cfg, video["bvid"], seconds=dur)
         if result.ok:
             seen[video["bvid"]] = int(time.time())
             done.append({**video, "played": round(result.played_seconds, 1)})
             log.info(
-                "养推荐流：看了 %s（tag=%s）%.0f 秒",
-                video["bvid"], video.get("tag"), result.played_seconds,
+                "养推荐流：看了 %s（source=%s, tag=%s）%.0f 秒",
+                video["bvid"], video.get("source", "-"), video.get("tag"), result.played_seconds,
             )
         else:
             log.warning("养推荐流：%s 播放失败（%s）", video["bvid"], result.reason)

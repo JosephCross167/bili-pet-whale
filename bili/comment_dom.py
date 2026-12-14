@@ -27,6 +27,7 @@ os.environ["TEMP"] = os.environ["TMP"] = str(_PW_TMP)
 log = get("comment_dom")
 
 MAX_TEXT = 60
+MAX_AT = 10
 
 
 @dataclass
@@ -36,6 +37,7 @@ class PostResult:
     reason: str = ""
     screenshot: str = ""
     mentioned: bool = False
+    mentioned_names: list[str] | None = None
 
 
 def _cookies(cfg: cfgmod.Config) -> list[dict]:
@@ -51,12 +53,33 @@ def _clean(text: str) -> str:
     return text[:MAX_TEXT]
 
 
+def _type_mentions(page, names: list[str]) -> tuple[bool, list[str]]:
+    """在评论框里依次 @ 一批人，返回 (有没有真 @ 上, 真 @ 上的昵称)。
+
+    真 @ 必须点补全框的候选 —— 按 Enter 只会换行，生成的是纯文本
+    `@昵称`，对方收不到通知（这个坑以前让「按指令 @ 了某某」全是假的）。
+    点不上就退回纯文本，保证评论本身能发出去。
+    """
+    from .reply_dom import _type_mention
+
+    at_names: list[str] = []
+    for name in names[:MAX_AT]:
+        if _type_mention(page, name):
+            at_names.append(name)
+        else:
+            log.info("@%s 没点上候选，退回纯文本", name)
+            page.keyboard.type("@" + name, delay=40)
+            page.wait_for_timeout(300)
+        page.keyboard.type(" ", delay=20)
+    return bool(at_names), at_names
+
+
 def post(
     cfg: cfgmod.Config,
     *,
     bvid: str,
     message: str,
-    mention: str | None = None,
+    mention: str | list[str] | None = None,
     sync_dynamic: bool = False,
     watch_seconds: int = 30,
 ) -> PostResult:
@@ -70,10 +93,14 @@ def post(
         return PostResult(reason="playwright 未安装")
 
     captured: dict = {}
+    at_names: list[str] = []
     try:
         with sync_playwright() as pw:
             browser = pw.chromium.launch(channel="msedge", headless=True, args=["--mute-audio"])
             ctx = browser.new_context(locale="zh-CN", viewport={"width": 1280, "height": 900})
+            # 卡死兜底：任何等待超过 1 分钟就抛异常，别把主循环一起拖住
+            ctx.set_default_timeout(60_000)
+            ctx.set_default_navigation_timeout(60_000)
             ctx.add_cookies(_cookies(cfg))
             page = ctx.new_page()
             def _on_response(r):
@@ -128,15 +155,13 @@ def post(
 
             mentioned = False
             if mention:
-                page.keyboard.type("@" + mention, delay=40)
-                page.wait_for_timeout(1200)
-                # @ 候选框：回车选第一个
-                page.keyboard.press("Enter")
-                page.wait_for_timeout(600)
-                mentioned = True
-                page.keyboard.type(" " + text, delay=35)
+                names = [mention] if isinstance(mention, str) else list(mention)
+                names = [n for n in names if n]
+                if names:
+                    mentioned, at_names = _type_mentions(page, names)
             else:
-                page.keyboard.type(text, delay=35)
+                at_names = []
+            page.keyboard.type(text, delay=35)
             page.wait_for_timeout(1000)
 
             if sync_dynamic:
@@ -175,7 +200,13 @@ def post(
             return PostResult(reason=f"发布请求 HTTP {status}", screenshot=str(shot))
 
         log.info("评论已发 %s：%s（rpid=%s，HTTP %s）", bvid, text[:20], captured.get("rpid"), captured.get("status"))
-        return PostResult(ok=True, rpid=captured.get("rpid"), screenshot=str(shot), mentioned=mentioned)
+        return PostResult(
+            ok=True,
+            rpid=captured.get("rpid"),
+            screenshot=str(shot),
+            mentioned=mentioned,
+            mentioned_names=at_names,
+        )
     except Exception as exc:  # noqa: BLE001 - 浏览器问题不该毁掉一整轮
         log.warning("DOM 发评论失败 %s：%s", bvid, type(exc).__name__)
         return PostResult(reason=f"{type(exc).__name__}")
@@ -187,7 +218,7 @@ def post(
 
 DELETE_JS = """
 (args) => {
-  const [needle, myUid] = args;
+  const [needle, myUid, wantRpid] = args;
 
   const deep = (el) => {
     let out = el.textContent || '';
@@ -211,8 +242,20 @@ DELETE_JS = """
   scan(document);
 
   for (const t of threads) {
-    const text = deep(t);
-    if (!text.includes(needle)) continue;
+    if (wantRpid) {
+      // 精确到 rpid：父 thread 的 deep text 也包含楼中楼正文，只按文本找会命中父评论
+      let found = false;
+      const hasRpid = (r) => {
+        if (found) return;
+        if (r.querySelector && r.querySelector('[data-rpid="' + wantRpid + '"]')) { found = true; return; }
+        r.querySelectorAll('*').forEach(el => { if (el.shadowRoot) hasRpid(el.shadowRoot); });
+      };
+      if (t.shadowRoot) hasRpid(t.shadowRoot);
+      hasRpid(t);
+      if (!found) continue;
+    } else if (!deep(t).includes(needle)) {
+      continue;
+    }
     // 只删自己的：优先看头像链接里的 uid，找不到属性才退回文本判断
     const profileEls = [];
     const scanUid = (r) => {
@@ -221,7 +264,7 @@ DELETE_JS = """
     };
     if (t.shadowRoot) scanUid(t.shadowRoot);
     if (profileEls.length && !profileEls.includes(String(myUid))) continue;
-    if (!profileEls.length && !text.includes(String(myUid))) continue;
+    if (!profileEls.length && wantRpid && !deep(t).includes(needle)) continue;
 
     const menus = [];
     const walk = (r) => {
@@ -234,9 +277,15 @@ DELETE_JS = """
     if (!menus.length) return 'no_menu';
 
     const menu = menus[0];
-    const items = menu.shadowRoot ? Array.from(menu.shadowRoot.querySelectorAll('li')) : [];
-    const del = items.find(li => (li.innerText || '').trim() === '删除');
-    if (!del) return 'no_delete_item';
+    const items = menu.shadowRoot ? Array.from(menu.shadowRoot.querySelectorAll('*')) : [];
+    // 菜单项文本不一定正好等于「删除」（可能带换行或包一层 span），用包含判断
+    const del = items.find(li => (li.innerText || '').trim() === '删除')
+             || items.find(li => !li.children.length && (li.innerText || '').trim().includes('删除'));
+    if (!del) {
+      // 菜单项是懒渲染的：先把它滚进视口，下一次调用再找
+      t.scrollIntoView({ block: 'center' });
+      return 'scrolled';
+    }
     del.click();
     return 'clicked';
   }
@@ -273,11 +322,126 @@ class DeleteResult:
     reason: str = ""
 
 
-def delete_comment(cfg: cfgmod.Config, *, bvid: str, text_hint: str) -> DeleteResult:
+EXPAND_ALL_JS = """
+() => {
+  const all = [];
+  const scan = (root) => {
+    root.querySelectorAll('*').forEach(el => {
+      if (el.shadowRoot) scan(el.shadowRoot);
+      all.push(el);
+    });
+  };
+  scan(document);
+  let n = 0;
+  for (const el of all) {
+    if (el.children.length) continue;
+    const t = (el.innerText || '').trim();
+    if (!t) continue;
+    if (!t.includes('点击查看') && !/^共\\s*\\d+\\s*条回复/.test(t)) continue;
+    try { el.click(); n += 1; } catch (e) { /* 忽略 */ }
+  }
+  return n;
+}
+"""
+
+
+# 定位「我发的、正文含 needle」那条评论的 bili-comment-renderer。
+# 2026-11 改版后已经没有 data-rpid 属性了，只能靠头像链接上的 data-user-profile-id + 正文匹配。
+FIND_MY_COMMENT_JS = """
+(args) => {
+  const [needle, myUid] = args;
+  const deep = (el) => {
+    let s = el.textContent || '';
+    const rec = (n) => {
+      n.querySelectorAll('*').forEach(c => {
+        if (c.shadowRoot) { s += ' ' + (c.shadowRoot.textContent || ''); rec(c.shadowRoot); }
+      });
+    };
+    if (el.shadowRoot) { s += ' ' + (el.shadowRoot.textContent || ''); rec(el.shadowRoot); }
+    rec(el);
+    return s;
+  };
+  const list = [];
+  const scan = (r) => {
+    r.querySelectorAll('*').forEach(el => {
+      if (el.tagName === 'BILI-COMMENT-RENDERER') list.push(el);
+      if (el.shadowRoot) scan(el.shadowRoot);
+    });
+  };
+  scan(document);
+  for (const r of list) {
+    if (!r.shadowRoot) continue;
+    const av = r.shadowRoot.querySelector('[data-user-profile-id]');
+    if (!av || av.getAttribute('data-user-profile-id') !== String(myUid)) continue;
+    if (!deep(r).includes(needle)) continue;
+    return r;
+  }
+  return null;
+}
+"""
+
+
+# 在拿到的那条 bili-comment-renderer 里取 ⋯ 按钮 / 菜单项「删除」的中心坐标。
+# ElementHandle 没有 .locator()，所以走 evaluate 拿坐标再用鼠标点。
+MORE_BOX_JS = """
+(el) => {
+  const bar = el.shadowRoot && el.shadowRoot.querySelector('bili-comment-action-buttons-renderer');
+  if (!bar || !bar.shadowRoot) return null;
+  const b = bar.shadowRoot.querySelector('#more button');
+  if (!b) return null;
+  const r = b.getBoundingClientRect();
+  if (r.width < 4 || r.height < 4) return null;
+  return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+}
+"""
+
+DEL_BOX_JS = """
+(el) => {
+  const bar = el.shadowRoot && el.shadowRoot.querySelector('bili-comment-action-buttons-renderer');
+  if (!bar || !bar.shadowRoot) return null;
+  const menu = bar.shadowRoot.querySelector('bili-comment-menu');
+  if (!menu || !menu.shadowRoot) return null;
+  const lis = Array.from(menu.shadowRoot.querySelectorAll('li'));
+  const d = lis.find(li => (li.innerText || '').trim().includes('删除'));
+  if (!d) return null;
+  const r = d.getBoundingClientRect();
+  if (r.width < 4 || r.height < 4) return null;
+  return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+}
+"""
+
+
+def delete_comment(
+    cfg: cfgmod.Config,
+    *,
+    bvid: str,
+    text_hint: str,
+    rpid: int | str = 0,
+    client=None,
+) -> DeleteResult:
     """删掉自己在某条视频下发的一条评论（按正文片段定位）。
 
     只删 uid 等于本账号的评论；找不到就不动。
+    - **楼中楼回复**：有 rpid + client 时直接走 API `/x/v2/reply/del`，实测真删得掉；
+    - **顶层评论**：API 返回 code=0 但评论还在（假成功），只能走浏览器 DOM。
     """
+    if rpid and client is not None:
+        try:
+            from . import actions
+
+            aid = client.get_payload(
+                "https://api.bilibili.com/x/web-interface/view", {"bvid": bvid}
+            )["data"]["aid"]
+            actions._post(  # noqa: SLF001 - 删除不属于内容行为，不走额度记账
+                client, cfg,
+                "https://api.bilibili.com/x/v2/reply/del",
+                {"oid": aid, "type": 1, "rpid": rpid, "csrf": client.csrf},
+            )
+            log.info("已删除楼中楼回复 %s#%s（API）", bvid, rpid)
+            return DeleteResult(ok=True)
+        except Exception as exc:  # noqa: BLE001
+            log.info("API 删除失败，改走 DOM：%s", type(exc).__name__)
+
     needle = " ".join((text_hint or "").split())[:20]
     if not needle:
         return DeleteResult(reason="需要正文片段来定位")
@@ -292,25 +456,51 @@ def delete_comment(cfg: cfgmod.Config, *, bvid: str, text_hint: str) -> DeleteRe
         with sync_playwright() as pw:
             browser = pw.chromium.launch(channel="msedge", headless=True, args=["--mute-audio"])
             ctx = browser.new_context(locale="zh-CN", viewport={"width": 1280, "height": 900})
+            # 卡死兜底：任何等待超过 1 分钟就抛异常，别把主循环一起拖住
+            ctx.set_default_timeout(60_000)
+            ctx.set_default_navigation_timeout(60_000)
             ctx.add_cookies(_cookies(cfg))
             page = ctx.new_page()
             page.goto(f"https://www.bilibili.com/video/{bvid}/", wait_until="domcontentloaded", timeout=45000)
-            page.wait_for_timeout(5000)
+            page.wait_for_selector("bili-comments", timeout=30000)
+            page.wait_for_timeout(3000)
             page.evaluate("() => document.querySelector('bili-comments')?.scrollIntoView({block:'center'})")
-            page.wait_for_timeout(2500)
+            page.wait_for_timeout(1500)
 
-            clicked = "no_thread"
-            for _ in range(6):
-                clicked = page.evaluate(DELETE_JS, [needle, cfg.account.uid])
-                if clicked == "clicked":
+            card = None
+            for _ in range(10):
+                handle = page.evaluate_handle(FIND_MY_COMMENT_JS, [needle, cfg.account.uid])
+                card = handle.as_element()
+                if card is not None:
                     break
                 page.mouse.wheel(0, 700)
                 page.wait_for_timeout(900)
-
-            if clicked != "clicked":
+            if card is None:
                 page.screenshot(path=str(shot))
                 browser.close()
-                return DeleteResult(reason=f"没找到可删的评论（{clicked}）")
+                return DeleteResult(reason="没找到自己那条评论")
+
+            # ⋯ 是 hover 才显示的（--bili-comment-hover-more-display）
+            card.scroll_into_view_if_needed(timeout=8000)
+            card.hover(timeout=5000)
+            page.wait_for_timeout(600)
+
+            more_box = card.evaluate(MORE_BOX_JS)
+            if not more_box:
+                page.screenshot(path=str(shot))
+                browser.close()
+                return DeleteResult(reason="找不到 ⋯ 按钮")
+            page.mouse.click(more_box["x"], more_box["y"])
+            page.wait_for_timeout(900)
+
+            # 菜单项：bili-comment-menu 的 shadowRoot 里，自己的评论才有「删除」
+            del_box = card.evaluate(DEL_BOX_JS)
+            if not del_box:
+                page.screenshot(path=str(shot))
+                browser.close()
+                return DeleteResult(reason="菜单里没有「删除」")
+            page.mouse.click(del_box["x"], del_box["y"])
+            page.wait_for_timeout(900)
 
             # 确认弹窗在 iframe 里，JS 直接扫不到，必须用 Playwright 的文本定位
             confirmed = "no_confirm"

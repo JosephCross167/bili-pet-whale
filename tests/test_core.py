@@ -10,9 +10,11 @@ import pathlib
 import tempfile
 import time
 import unittest
+from datetime import datetime
 from unittest import mock
 
-from bili import commands, config, guard, mentions, mood, quota
+import runner
+from bili import at_mentions, commands, config, guard, mentions, mood, quota
 from brain import attitude
 from brain import profile as profile_mod
 
@@ -255,13 +257,13 @@ class TestMentions(unittest.TestCase):
         cfg = temp_cfg()
         with mock.patch.object(mentions, "name_of", return_value="张三"):
             ok, msg = mentions.add(
-                FakeClient(), cfg, target_uid=123456,
+                FakeClient(), cfg, uids=[123456],
                 from_uid=cfg.targets.admin_uid, bvid="BV1xx411c7mD",
             )
             self.assertTrue(ok, msg)
             self.assertEqual(mentions.pending_count(cfg), 1)
             task = mentions.consume(cfg)
-            self.assertEqual(task["name"], "张三")
+            self.assertEqual(task["targets"], [{"uid": 123456, "name": "张三"}])
             self.assertEqual(task["bvid"], "BV1xx411c7mD")
             self.assertEqual(mentions.pending_count(cfg), 0)
 
@@ -269,7 +271,7 @@ class TestMentions(unittest.TestCase):
         cfg = temp_cfg()
         with mock.patch.object(mentions, "name_of", return_value="张三"):
             ok, msg = mentions.add(
-                FakeClient(), cfg, target_uid=123456, from_uid=cfg.targets.admin_uid
+                FakeClient(), cfg, uids=[123456], from_uid=cfg.targets.admin_uid
             )
             self.assertFalse(ok)
             self.assertIn("BV", msg)
@@ -278,10 +280,22 @@ class TestMentions(unittest.TestCase):
         cfg = temp_cfg()
         with mock.patch.object(mentions, "name_of", return_value=""):
             ok, msg = mentions.add(
-                FakeClient(), cfg, target_uid=999,
+                FakeClient(), cfg, uids=[999],
                 from_uid=cfg.targets.admin_uid, bvid="BV1xx411c7mD",
             )
             self.assertFalse(ok)
+
+    def test_legacy_single_uid_task(self):
+        """旧格式（单个 uid）读进来要能自动补成 targets。"""
+        cfg = temp_cfg()
+        cfg.paths.state.joinpath("mention_tasks.json").write_text(
+            json.dumps({"tasks": [{"uid": 123456, "name": "老王",
+                                   "bvid": "BV1xx411c7mD",
+                                   "expires_at": 9999999999}]}),
+            encoding="utf-8",
+        )
+        task = mentions.consume(cfg)
+        self.assertEqual(task["targets"], [{"uid": 123456, "name": "老王"}])
 
     def test_expired_task_not_consumed(self):
         cfg = temp_cfg()
@@ -290,6 +304,71 @@ class TestMentions(unittest.TestCase):
             encoding="utf-8",
         )
         self.assertIsNone(mentions.consume(cfg))
+
+
+class TestMailSlots(unittest.TestCase):
+    """日报邮件一天最多两封：午场一次、晚场一次。"""
+
+    def test_slot_windows(self):
+        for hour, want in (
+            (2, None), (9, None), (10, None), (11, "noon"), (12, "noon"),
+            (14, "noon"), (15, None), (19, None), (20, "night"),
+            (21, "night"), (23, "night"),
+        ):
+            self.assertEqual(
+                runner._mail_slot(datetime(2026, 11, 2, hour, 30)), want, f"{hour} 点"
+            )
+
+    def test_claim_is_once_per_slot_per_day(self):
+        cfg = temp_cfg()
+        with mock.patch.object(guard, "now_in", return_value=datetime(2026, 11, 2, 12, 30)):
+            self.assertEqual(runner._claim_mail_slot(cfg), "noon")
+            self.assertIsNone(runner._claim_mail_slot(cfg))
+        with mock.patch.object(guard, "now_in", return_value=datetime(2026, 11, 2, 15, 30)):
+            self.assertIsNone(runner._claim_mail_slot(cfg))
+        with mock.patch.object(guard, "now_in", return_value=datetime(2026, 11, 2, 21, 0)):
+            self.assertEqual(runner._claim_mail_slot(cfg), "night")
+            self.assertIsNone(runner._claim_mail_slot(cfg))
+
+    def test_new_day_resets(self):
+        cfg = temp_cfg()
+        with mock.patch.object(guard, "now_in", return_value=datetime(2026, 11, 2, 12, 30)):
+            self.assertEqual(runner._claim_mail_slot(cfg), "noon")
+        with mock.patch.object(guard, "now_in", return_value=datetime(2026, 11, 3, 12, 30)):
+            self.assertEqual(runner._claim_mail_slot(cfg), "noon")
+
+
+class TestMentionText(unittest.TestCase):
+    def test_custom_phrase_is_verbatim(self):
+        cfg = temp_cfg()
+        text = runner._mention_text(cfg, cfg.targets.admin_uid, "我给你们推荐这个视频")
+        self.assertEqual(text, "我给你们推荐这个视频")
+
+    def test_blank_phrase_calls_master(self):
+        cfg = temp_cfg()
+        text = runner._mention_text(cfg, cfg.targets.admin_uid, "")
+        self.assertIn("主人", text)
+
+    def test_stranger_phrase_is_neutral(self):
+        cfg = temp_cfg()
+        text = runner._mention_text(cfg, 123456789, "")
+        self.assertIn("有人", text)
+
+
+class TestWatchIntent(unittest.TestCase):
+    def test_share_words_detected(self):
+        for text in ("来看这个视频", "这个看看", "这是你吗", "给你看个好东西"):
+            self.assertTrue(at_mentions.wants_watch(text), text)
+
+    def test_task_words_are_not_share(self):
+        for text in ("帮我在楼中楼@主人", "点个赞", "去评论区说句话"):
+            self.assertFalse(at_mentions.wants_watch(text), text)
+
+    def test_alias_binds_to_admin(self):
+        cfg = temp_cfg()
+        self.assertEqual(
+            at_mentions.alias_uid(cfg, "帮我在楼中楼@主人"), cfg.targets.admin_uid
+        )
 
 
 if __name__ == "__main__":

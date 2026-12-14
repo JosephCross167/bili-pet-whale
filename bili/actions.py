@@ -4,8 +4,6 @@
 1. 收件人/目标必须在白名单（`config.toml [targets]`），代码里逐条校验；
 2. 必须有 csrf（bili_jct），没有说明 cookie 不完整；
 3. 调用方必须显式传入 `confirm=True`——避免"顺手调一下"变成线上事故。
-
-P1 的 runner 不会 import 这个模块；它只在被明确调用时工作。
 """
 
 from __future__ import annotations
@@ -29,6 +27,7 @@ LINK_RE_DYNAMIC = re.compile(r"(https?://|www\\.)", re.I)
 SEND_DM = "https://api.vc.bilibili.com/web_im/v1/web_im/send_msg"
 REPLY_ADD = "https://api.bilibili.com/x/v2/reply/add"
 DYNAMIC_ADD = "https://api.bilibili.com/x/dynamic/feed/create/dyn"
+DYNAMIC_DEL = "https://api.vc.bilibili.com/dynamic_svr/v1/dynamic_svr/rm_dynamic"
 
 
 class ActionRefused(RuntimeError):
@@ -53,16 +52,42 @@ def _device_id(cfg: cfgmod.Config) -> str:
     return str(dev_id)
 
 
-def _post(client: Client, cfg: cfgmod.Config, url: str, data: dict) -> dict:
-    """所有写操作都从这里出去：先过每小时天花板，再发。"""
+def _post(
+    client: Client,
+    cfg: cfgmod.Config,
+    url: str,
+    data: dict | None = None,
+    *,
+    json_body: dict | None = None,
+    params: dict | None = None,
+    referer: str = "",
+) -> dict:
+    """所有写操作都从这里出去：先过每小时天花板，再发。
+
+    多数接口吃 form（data=）；动态发布比较挑，要 JSON body 且 wbi+csrf 挂 query，
+    所以留了 `json_body` / `params` / `referer` 三个口子。
+    """
     if quota.over(cfg, "write"):
         raise ActionRefused(
             f"本小时写操作已达上限 {quota.limit(cfg, 'write')} 次，先停手（下个整点恢复）"
         )
     quota.bump("write")
     client._pace()  # noqa: SLF001 - 复用同一套限速
+    kwargs: dict = {"timeout": client.timeout}
+    if params:
+        kwargs["params"] = params
+    if json_body is not None:
+        kwargs["json"] = json_body
+        headers = {"Content-Type": "application/json"}
+        if referer:
+            headers["Referer"] = referer
+        kwargs["headers"] = headers
+    else:
+        kwargs["data"] = data or {}
+        if referer:
+            kwargs["headers"] = {"Referer": referer}
     try:
-        resp = client.session.post(url, data=data, timeout=client.timeout)
+        resp = client.session.post(url, **kwargs)
     except Exception as exc:  # noqa: BLE001
         raise BiliError(f"写请求失败：{type(exc).__name__}") from None
     if resp.status_code == 412:
@@ -77,7 +102,9 @@ def _post(client: Client, cfg: cfgmod.Config, url: str, data: dict) -> dict:
     if code == -101:
         raise BiliError("未登录（-101）")
     if code == -401 and isinstance(payload.get("data"), dict) and payload["data"].get("ga_data"):
-        raise NeedVerify(f"需要人机验证（{payload['data'].get('ga_data', {}).get('decision_ctx', {}).get('origin_scene', '?')}）")
+        raise NeedVerify(
+            f"需要人机验证（{payload['data'].get('ga_data', {}).get('decision_ctx', {}).get('origin_scene', '?')}）"
+        )
     if code in (-352, -412, -401):
         raise RiskControl(f"写操作触发风控（{code}）")
     if code != 0:
@@ -97,7 +124,10 @@ def send_dm(client: Client, cfg: cfgmod.Config, uid: int, text: str, *, confirm:
         raise ActionRefused("缺少 bili_jct（csrf），cookie 不完整")
 
     stamp = int(time.time())
-    payload = _post(client, cfg, SEND_DM,
+    payload = _post(
+        client,
+        cfg,
+        SEND_DM,
         {
             "msg[sender_uid]": cfg.account.uid,
             "msg[receiver_id]": uid,
@@ -123,8 +153,13 @@ def post_comment(
     at: dict[str, int] | None = None,
     bvid: str = "",
     confirm: bool = False,
+    root: int = 0,
+    parent: int = 0,
 ) -> dict:
-    """发一条评论。at 传 {昵称: uid}，两个 UID 都必须在白名单里。"""
+    """发一条评论。at 传 {昵称: uid}，UID 必须在白名单里。
+
+    root/parent 非 0 时发的是楼中楼回复（root=根评论 rpid，parent=被回复的 rpid）。
+    """
     if not confirm:
         raise ActionRefused("post_comment 需要 confirm=True")
     for name, uid in (at or {}).items():
@@ -148,6 +183,9 @@ def post_comment(
     }
     if at:
         data["at_name_to_mid"] = json.dumps(at, ensure_ascii=False)
+    if root:
+        data["root"] = root
+        data["parent"] = parent or root
 
     # 评论接口走 wbi 签名（抓包里的 w_rid/wts 就是证据）；不签名等于告诉服务端"我不是网页"
     params = {
@@ -186,11 +224,11 @@ def post_dynamic(
     aid: int | None = None,
     confirm: bool = False,
 ) -> dict:
-    """发一条动态；带 aid 就是「转发视频到动态」。
+    """发一条纯文本动态；带 aid 就是「转发视频到动态」。
 
-    用途是给评论留溯源入口，也让账号更像活人（真人发评论常顺手转动态）。
-    ⚠ 这个接口的 dyn_req 结构是照社区文档拼的，**第一次实发要盯着返回码**，
-    失败就只记日志、不影响评论本身。
+    接口组合：**JSON body**（`{"dyn_req": {...}}`）
+    + **wbi 签名和 csrf 放在 query string**。用 form 提交会稳定返回 `-400 请求错误`
+    （JSON body 里带 csrf 则是 `-111 CSRF 校验失败`）。
     """
     if not confirm:
         raise ActionRefused("post_dynamic 需要 confirm=True")
@@ -199,6 +237,8 @@ def post_dynamic(
         raise ActionRefused("动态正文为空")
     if LINK_RE_DYNAMIC.search(text):
         raise ActionRefused("动态正文里不带链接")
+    if not client.csrf:
+        raise ActionRefused("缺少 bili_jct（csrf），cookie 不完整")
 
     req: dict = {
         "content": {"contents": [{"raw_text": text, "type": 1, "biz_id": ""}]},
@@ -207,14 +247,32 @@ def post_dynamic(
     if aid:
         req["attach_card"] = {"type": "DYNAMIC_TYPE_AV", "biz_id": int(aid)}
 
+    signed = client.signer().sign({})
     payload = _post(
         client,
         cfg,
         DYNAMIC_ADD,
-        {"dyn_req": json.dumps(req, ensure_ascii=False), "csrf": client.csrf},
+        json_body={"dyn_req": req},
+        params={**signed, "csrf": client.csrf},
+        referer="https://t.bilibili.com/",
     )
     dyn_id = (payload.get("data") or {}).get("dyn_id")
     log.info("动态已发：dyn_id=%s aid=%s", dyn_id, aid)
+    return payload
+
+
+def delete_dynamic(client: Client, cfg: cfgmod.Config, dyn_id: int | str, *, confirm: bool = False) -> dict:
+    """删自己发的动态。"""
+    if not confirm:
+        raise ActionRefused("delete_dynamic 需要 confirm=True")
+    payload = _post(
+        client,
+        cfg,
+        DYNAMIC_DEL,
+        {"dynamic_id": str(dyn_id), "csrf": client.csrf},
+        referer="https://t.bilibili.com/",
+    )
+    log.info("动态已删：dyn_id=%s", dyn_id)
     return payload
 
 
@@ -279,4 +337,3 @@ def favorite(client: Client, cfg: cfgmod.Config, aid: int, *, confirm: bool = Fa
     )
     log.info("已收藏：aid=%s → 夹子 %s", aid, cfg.actions.fav_folder)
     return payload
-

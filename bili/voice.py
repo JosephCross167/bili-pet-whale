@@ -17,7 +17,7 @@ from bili.client import BiliError, Client, RiskControl
 from bili.llm import Llm
 from bili.logs import get
 from bili.store import atomic_write_json, read_json
-from bili.video import Video, top_comments, transcript
+from bili.video import Video, top_comments, watch_note
 from brain import comment as comment_brain
 from brain import profile as profile_mod
 from brain import score as score_mod, speak
@@ -168,16 +168,16 @@ def head(client: Client, cfg: cfgmod.Config, llm: Llm, digest, *, allow_chat: bo
             break
         if text is None:
             history = context.render(cfg, item.talker_id)
-            # 私信里出现 BV 号 → 先取内容摘要，这样它就能真的"看过"再回答
+            # 私信里出现 BV 号 → 先读视频线索（摘要 / 弹幕 / 热评 / 真播），这样它就能真的"看过"再回答
             summary = ""
             match = BV_RE.search(item.text)
             if match:
                 try:
-                    summary = transcript(client, match.group(0))
+                    summary = watch_note(client, cfg, match.group(0), seconds=25)
                     if summary:
-                        log.info("私信里读了 %s：摘要 %s 字", match.group(0), len(summary))
+                        log.info("私信里读了 %s：线索 %s 字", match.group(0), len(summary))
                 except Exception as exc:  # noqa: BLE001
-                    log.warning("读视频摘要失败：%s", type(exc).__name__)
+                    log.warning("读视频线索失败：%s", type(exc).__name__)
             text = speak.reply(llm, cfg, who, item.text, history, transcript=summary)
         if not text:
             continue
@@ -314,15 +314,19 @@ def _maybe_comment(client: Client, cfg: cfgmod.Config, llm: Llm, picks, names) -
             mention_name = names[mention_uid]
 
     if mention_name:
-        # @ 的评论：正文只放客套话，不带评价（这是之前定死的规则）
-        text = speak.mention(mention_name).split(" ", 1)[-1]
+        # @ 的评论：正文一句话，叫主人来看（由模型按视频气氛写，避免重复模板）
+        text = speak.mention(
+            llm, cfg, mention_name,
+            title=video.title,
+            recent=replies.recent_mentions(cfg, limit=5),
+        )
         sync = False
         mention_arg = mention_name
     else:
         comments = top_comments(client, video.aid, count=8)
-        # 尽量拿到内容摘要（AI 总结/字幕），拿不到就退回标题+标签
+        # 尽量拿到真内容（AI 摘要 / 弹幕 / 热评），拿不到才退回标题+标签
         try:
-            summary = transcript(client, video.bvid)
+            summary = watch_note(client, cfg, video.bvid, seconds=25)
         except Exception:  # noqa: BLE001
             summary = ""
         try:

@@ -17,15 +17,21 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import faulthandler
 import json
+import os
 import random
 import sys
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
 
 from bili import config as cfgmod
-from bili import actions, at_mentions, comment_dom, dm, feed, guard, mailer, mentions, reply_dom, replies, seed, taste, voice, watch
+from bili import (
+    actions, at_mentions, comment_dom, dm, feed, guard, mailer,
+    mentions, reply_dom, replies, seed, taste, video, voice, watch,
+)
 from bili.client import API, BiliError, Client, NetworkProblem, NotLoggedIn, RiskControl
 from bili.llm import Llm, LlmError
 from brain import intent as intent_mod
@@ -219,6 +225,36 @@ def _report_section(
     lines += _comment_block(pending_comments or [])
     lines += _pause_block(cfg)
     return "\n".join(lines).rstrip()
+
+
+def _mail_slot(now: datetime) -> str | None:
+    """日报邮件只在这两个时段各发一次：午场 11-15 点、晚场 20-24 点。"""
+    hour = now.hour
+    if 11 <= hour < 15:
+        return "noon"
+    if 20 <= hour < 24:
+        return "night"
+    return None
+
+
+def _claim_mail_slot(cfg: cfgmod.Config) -> str | None:
+    """认领今天的邮件场次。返回场次名表示该发；None 表示这轮不该发。"""
+    now = guard.now_in(cfg)
+    slot = _mail_slot(now)
+    if slot is None:
+        return None
+    path = cfg.paths.state / "mail_slots.json"
+    data = read_json(path, {}) or {}
+    today = f"{now:%Y-%m-%d}"
+    if data.get("date") != today:
+        data = {"date": today, "slots": []}
+    slots = list(data.get("slots") or [])
+    if slot in slots:
+        return None
+    slots.append(slot)
+    data["slots"] = slots
+    atomic_write_json(path, data)
+    return slot
 
 
 def _compose_report(cfg: cfgmod.Config, existing: str, section: str) -> str:
@@ -426,7 +462,10 @@ def run(
             for pick in picks[: cfg.p1.max_comment_drafts]:
                 try:
                     comments = top_comments(client, pick.video.aid, count=8) if pick.video.aid else []
-                    pick.would_do, pick.draft = comment.draft_for(llm, pick.video, comments)
+                    note = _watch_note(cfg, client, pick.video.bvid) if pick.video.aid else ""
+                    pick.would_do, pick.draft = comment.draft_for(
+                        llm, pick.video, comments, transcript=note
+                    )
                 except Exception as exc:  # noqa: BLE001 - 草稿失败不该毁掉整篇日报
                     log.warning("草稿失败 %s：%s", pick.video.bvid, type(exc).__name__)
 
@@ -471,12 +510,16 @@ def run(
         log.info("日报已写：%s", report_path)
 
         if send_mail:
-            label = "午场" if guard.now_in(cfg).hour < 18 else "晚场"
-            subject = f"[bili-pet] {guard.now_in(cfg):%m-%d} {label} 拟发"
-            try:
-                mailer.send(cfg, subject, section)
-            except mailer.MailError as exc:
-                log.error("报告邮件没发出去：%s", exc)
+            slot = _claim_mail_slot(cfg)
+            if slot is None:
+                log.info("本轮不发日报邮件（今天该场次已发过，或不在午场/晚场时段）")
+            else:
+                label = "午场" if slot == "noon" else "晚场"
+                subject = f"[bili-pet] {guard.now_in(cfg):%m-%d} {label} 拟发"
+                try:
+                    mailer.send(cfg, subject, section)
+                except mailer.MailError as exc:
+                    log.error("报告邮件没发出去：%s", exc)
 
         print(f"\n日报：{report_path}")
         return 0
@@ -501,6 +544,40 @@ def _alert(cfg: cfgmod.Config, reason: str) -> None:
         log.warning("告警邮件没发出去：%s", exc)
 
 
+WATCHDOG_LIMIT = 600  # 秒：主循环这么久没动静，就认为卡死了
+
+
+def _sleep_beat(
+    beat: dict, total: float, step: float = 20.0, *, cfg: cfgmod.Config | None = None
+) -> None:
+    """分段睡，每段刷新一次心跳，并顺手检查 stop.flag。"""
+    left = float(total)
+    while left > 0:
+        chunk = min(step, left)
+        if cfg is not None and (cfg.paths.state / "stop.flag").exists():
+            return
+        time.sleep(chunk)
+        left -= chunk
+        beat["at"] = time.monotonic()
+
+
+def _watch_daemon(cfg: cfgmod.Config, beat: dict) -> None:
+    """主循环卡死兜底：超时 dump 全线程栈并退出，交由 supervisor 拉起。"""
+    while True:
+        time.sleep(30)
+        idle = time.monotonic() - float(beat.get("at") or 0)
+        if idle <= WATCHDOG_LIMIT:
+            continue
+        log.error("主循环已 %d 秒没动静，dump 栈后自杀（supervisor 会拉起）", int(idle))
+        try:
+            with (cfg.paths.logs / "hang-stack.log").open("a", encoding="utf-8") as fh:
+                fh.write(f"\n===== {datetime.now():%Y-%m-%d %H:%M:%S} 卡死 {int(idle)} 秒 =====\n")
+                faulthandler.dump_traceback(file=fh, all_threads=True)
+        except Exception:  # noqa: BLE001
+            pass
+        os._exit(1)
+
+
 def daemon(cfg: cfgmod.Config, *, use_ai: bool, use_say: bool, send_mail: bool) -> int:
     """常驻：开机起来，关机才结束。一直盯私信，每隔 main_interval_minutes 跑一次完整流程。
 
@@ -519,13 +596,18 @@ def daemon(cfg: cfgmod.Config, *, use_ai: bool, use_say: bool, send_mail: bool) 
         cfg.session.dm_poll_seconds,
         cfg.daemon.main_interval_minutes,
     )
-    last_round = -1.0e9
+    # 重启后先等 10 分钟再跑第一轮完整流程，避免频繁重启触发重复汇报
+    last_round = time.monotonic() - cfg.daemon.main_interval_minutes * 60 + 600
     polls = 0
     fail_streak = 0
     last_comment = -1.0e9
     last_reply = -1.0e9
     last_seed = -1.0e9
     last_at = -1.0e9
+    beat = {"at": time.monotonic()}
+    threading.Thread(
+        target=_watch_daemon, args=(cfg, beat), name="watchdog", daemon=True
+    ).start()
     try:
         client = load_client(cfg)
         while True:
@@ -548,6 +630,7 @@ def daemon(cfg: cfgmod.Config, *, use_ai: bool, use_say: bool, send_mail: bool) 
                 continue
 
             now = time.monotonic()
+            beat["at"] = now
             hour = guard.now_in(cfg).hour
 
             # 评论区 @ 指令：每 5 分钟看一次
@@ -571,7 +654,12 @@ def daemon(cfg: cfgmod.Config, *, use_ai: bool, use_say: bool, send_mail: bool) 
                 remaining = cfg.seed.per_day - used
                 if remaining > 0 and 8 <= hour < 23:
                     try:
-                        watched = seed.run(cfg, client, count=remaining, seconds=cfg.seed.seconds)
+                        watched = seed.run(
+                            cfg, client,
+                            count=1,
+                            seconds=cfg.seed.seconds,
+                            seconds_max=cfg.seed.seconds_max,
+                        )
                         for _ in watched:
                             guard.bump(cfg, "seed")
                         if watched:
@@ -655,7 +743,7 @@ def daemon(cfg: cfgmod.Config, *, use_ai: bool, use_say: bool, send_mail: bool) 
                 base = min(900, max(base, 120 * (2 ** (fail_streak - 1))))
                 log.info("连续失败 %s 次，本轮间隔拉到 %s 秒", fail_streak, base)
             jitter = random.randint(0, cfg.session.poll_jitter_seconds) if 8 <= hour < 23 else 0
-            time.sleep(base + jitter)
+            _sleep_beat(beat, base + jitter, cfg=cfg)
     except KeyboardInterrupt:
         log.info("收到中断，常驻模式退出")
         return 130
@@ -712,6 +800,11 @@ def _video_title(client: Client, bvid: str) -> str:
         return ""
 
 
+def _watch_note(cfg: cfgmod.Config, client: Client, bvid: str) -> str:
+    """真去看一眼（实现在 `bili/video.watch_note`）。"""
+    return video.watch_note(client, cfg, bvid, seconds=25)
+
+
 def _at_from_whitelist(cfg: cfgmod.Config, client: Client, llm, item: dict) -> bool:
     """你 @ 它：按私信标准——先让模型判断意图，再决定做什么。"""
     bvid = item.get("bvid") or ""
@@ -720,7 +813,6 @@ def _at_from_whitelist(cfg: cfgmod.Config, client: Client, llm, item: dict) -> b
     if not bvid or not rpid or llm is None:
         return False
 
-    # 拿 aid / 标题（点赞、推荐都要用）
     aid = None
     title = ""
     try:
@@ -733,17 +825,27 @@ def _at_from_whitelist(cfg: cfgmod.Config, client: Client, llm, item: dict) -> b
 
     decision = intent_mod.parse(llm, text)
     action = decision["action"]
+    if action == "mention" and not decision.get("uid"):
+        decision["uid"] = at_mentions.alias_uid(cfg, text)
     did = ""
+    ask_uid = False
+    mention_name = ""
 
-    if action == "mention" and decision["uid"]:
-        ok, reply = mentions.add(
-            client, cfg,
-            target_uid=decision["uid"],
-            from_uid=int(item["uid"]),
-            bvid=decision["bvid"] or bvid,
-        )
-        log.info("评论区 @ 指令：%s", reply)
-        did = "记下了那条 @ 指令"
+    # 「@你 来看这个」只是分享看片，不等于派活
+    share_watch = bool(bvid) and not (action == "mention" and decision.get("uid")) and (
+        at_mentions.wants_watch(text) or action in ("chat", "none")
+    )
+    if share_watch:
+        log.info("评论区 @ 当作分享视频：%s", text[:40])
+
+    if action == "mention" and decision.get("uid"):
+        mention_name = mentions.name_of(client, decision["uid"])
+        if mention_name:
+            log.info("评论区 @ 指令：楼中楼 @ %s（uid=%s）", mention_name, decision["uid"])
+        else:
+            ask_uid = True
+    elif share_watch:
+        pass
     elif action == "like" and aid:
         try:
             actions.like(client, cfg, int(aid), confirm=True)
@@ -766,37 +868,124 @@ def _at_from_whitelist(cfg: cfgmod.Config, client: Client, llm, item: dict) -> b
             log.warning("收藏失败：%s", type(exc).__name__)
     elif action == "recommend":
         did = _recommend_line(client, cfg, bvid)
+    elif action == "mention":
+        ask_uid = True
+        log.info("评论区 @ 指令缺 uid，改为问用户要 uid：%s", text[:40])
 
+    watch_summary = _watch_note(cfg, client, bvid) if share_watch else ""
     prompt = (
         f"有人在视频《{title}》的评论区 @ 了你，说：「{text[:100]}」\n"
+        + (f"你要在这条回复里 @ 一下「{mention_name}」，已经 @ 上了。顺口说一句就行。\n"
+           if mention_name else "")
         + (f"你刚做了这件事：{did}。顺口告诉他。\n" if did else "")
+        + (f"这条视频讲的是：{watch_summary}\n"
+           "ta 是在把视频分享给你看，不是让你去 @ 谁。说的话要落到视频内容上，别问 uid。\n"
+           if watch_summary else "")
+        + ("ta 只是把视频分享给你看，不是让你去 @ 谁，别问 ta 要 uid。\n"
+           if share_watch and not watch_summary else "")
+        + (
+            "ta 要你去 @ 某个人，但没给数字 uid。温和地问 ta 要一下 uid，说明昵称容易认错人。\n"
+            if ask_uid
+            else ""
+        )
         + "回 ta 一句，10~40 字，像在评论区接话。\n"
-        "硬规则：你没跟着看这条视频，别假装看过；但不要说自己「没有眼睛」「没有耳朵」。"
+        + ("硬规则：你只看了剧情摘要、没看画面，别编具体镜头。"
+           if watch_summary
+           else "硬规则：你没跟着看这条视频，别假装看过。")
+        + "不要说自己「没有眼睛」「没有耳朵」。"
     )
     reply = speak_mod._ask(llm, cfg, prompt, limit=60)
     if not reply:
         return False
 
-    result = _reply_at(cfg, item, bvid, reply)
+    result = _reply_at(cfg, client, item, bvid, reply, mention=mention_name)
     if result.ok:
         guard.bump(cfg, f"reply_{item['uid']}")
-        log.info("回复评论区 @（%s）：%s", item.get("name"), reply[:24])
+        at_note = f"（已 @ {mention_name}）" if getattr(result, "mentioned", False) else ""
+        log.info("回复评论区 @（%s）%s：%s", item.get("name"), at_note, reply[:24])
         return True
     log.warning("回复评论区 @ 失败：%s", result.reason)
     return False
 
 
-def _reply_at(cfg: cfgmod.Config, item: dict, bvid: str, reply: str):
-    """顶层评论没有楼中楼可点，就用「带 @ 的新评论」；楼中楼才走 reply_dom。"""
+def _api_reply(
+    client: Client,
+    cfg: cfgmod.Config,
+    *,
+    aid: int,
+    bvid: str,
+    root: int,
+    parent: int,
+    text: str,
+) -> int:
+    """走 API 在楼中楼里发一条。成功返回新评论的 rpid，失败返回 0。"""
+    if not (aid and parent):
+        return 0
+    try:
+        got = actions.post_comment(
+            client,
+            cfg,
+            aid=aid,
+            message=text,
+            bvid=bvid,
+            confirm=True,
+            root=root or parent,
+            parent=parent,
+        )
+    except (actions.ActionRefused, BiliError) as exc:
+        log.warning("API 楼中楼失败：%s", exc)
+        return 0
+    body = (got.get("data") or {}).get("reply") or {}
+    if str(body.get("state")) == "0" and body.get("rpid"):
+        return int(body["rpid"])
+    log.warning("API 楼中楼 state=%s —— 不是可见状态", body.get("state"))
+    return 0
+
+
+def _reply_their(client: Client, cfg: cfgmod.Config, item: dict, text: str):
+    """回「回复我的」里那一条：API 优先，失败才退回浏览器。"""
+    aid = int(item.get("aid") or 0)
+    rpid = int(item.get("rpid") or 0)
+    root = int(item.get("root_rpid") or 0) or rpid
+    new = _api_reply(
+        client, cfg, aid=aid, bvid=item.get("bvid", ""), root=root, parent=rpid, text=text
+    )
+    if new:
+        return reply_dom.ReplyResult(ok=True, rpid=new)
+    return reply_dom.reply(
+        cfg,
+        bvid=item.get("bvid", ""),
+        target_rpid=item.get("rpid"),
+        text=text,
+        root_text=item.get("my_comment", ""),
+    )
+
+
+def _reply_at(
+    cfg: cfgmod.Config, client: Client, item: dict, bvid: str, reply: str, mention: str = ""
+):
+    """在评论区楼中楼里回一条（优先走 API；需要额外 @ 第三方时走 DOM）。"""
+    rpid = int(item.get("comment_rpid") or 0)
+    root = int(item.get("root_rpid") or 0) or rpid
+    aid = int(item.get("aid") or 0)
+
+    if rpid and aid and not mention:
+        new = _api_reply(
+            client, cfg, aid=aid, bvid=bvid, root=root, parent=rpid, text=reply
+        )
+        if new:
+            return reply_dom.ReplyResult(ok=True, rpid=new)
+
     name = item.get("name") or ""
     if item.get("is_root_comment") or not item.get("root_rpid"):
-        # 顶层评论：点它自己的「回复」，发出去是楼中楼，不是另起一条
         root_text = (item.get("text") or "").lstrip("@").strip()
-        for token in (name, "爱睡懒觉小肥鱼"):
-            root_text = root_text.replace("@" + token, "").strip()
-        # 只走楼中楼；不再退回「带 @ 的新评论」——那会在评论区另起一条
-        return reply_dom.reply_root(cfg, bvid=bvid, root_text=root_text, text=reply)
-    return reply_dom.reply(cfg, bvid=bvid, target_rpid=item.get("comment_rpid"), text=reply)
+        for token in (name, cfg.account.name):
+            if token:
+                root_text = root_text.replace("@" + token, "").strip()
+        return reply_dom.reply_root(cfg, bvid=bvid, root_text=root_text, text=reply, mention=mention)
+    return reply_dom.reply(
+        cfg, bvid=bvid, target_rpid=item.get("comment_rpid"), text=reply, mention=mention
+    )
 
 
 def _recommend_line(client: Client, cfg: cfgmod.Config, bvid: str) -> str:
@@ -845,7 +1034,7 @@ def _at_from_stranger(cfg: cfgmod.Config, client: Client, llm, item: dict) -> bo
     )
     if not reply:
         return False
-    result = _reply_at(cfg, item, bvid, reply)
+    result = _reply_at(cfg, client, item, bvid, reply)
     if result.ok:
         guard.bump(cfg, f"reply_{uid}")
         guard.bump(cfg, "reply_strangers")
@@ -854,33 +1043,48 @@ def _at_from_stranger(cfg: cfgmod.Config, client: Client, llm, item: dict) -> bo
     return False
 
 
+def _mention_text(cfg: cfgmod.Config, from_uid: int, note: str) -> str:
+    """拼出「@ 一群人」那条评论的正文。给了文案就原样发送，没给用默认句子。"""
+    note = (note or "").strip()
+    if note:
+        return note
+    by = "主人" if cfg.targets.is_allowed(from_uid) else "有人"
+    return f"{by}让我 @ 你们一下～（尾鳍一摆）"
+
+
 def _mention_tick(cfg: cfgmod.Config, client: Client) -> None:
-    """执行「指定 @ 某人」的授权：在指定视频下留一条带 @ 的评论。"""
+    """执行「指定 @ 某人」的授权：在指定视频下留一条带 @ 的评论（单条最多 @ 10 人）。"""
     if guard.is_paused(cfg) or guard.breaker_reason(cfg):
         return
     task = mentions.consume(cfg)
     if not task:
         return
 
-    name = task.get("name") or ""
+    targets = [t for t in (task.get("targets") or []) if t.get("name")]
     bvid = task.get("bvid") or ""
-    if not name or not bvid:
+    if not targets or not bvid:
         log.warning("@ 指令缺参数，丢弃：%s", task)
         return
     if guard.budget_left(cfg, "comment", special=True) <= 0:
         log.warning("评论到硬上限，@ 指令推迟")
         return
 
-    phrase = speak_mod.mention(name).split(" ", 1)[-1]
-    text = f"主人让我 @ 你一下～{phrase}"
+    from_uid = int(task.get("from_uid") or 0)
+    text = _mention_text(cfg, from_uid, task.get("phrase") or "")
+    names = [t["name"] for t in targets]
     result = comment_dom.post(
-        cfg, bvid=bvid, message=text, mention=name,
+        cfg, bvid=bvid, message=text, mention=names,
         sync_dynamic=False, watch_seconds=0,
     )
     if result.ok:
         guard.record(cfg, "comment", special=True)
-        guard.bump_at(cfg, int(task.get("uid") or 0))
-        log.info("按指令在 %s 下 @ 了 %s", bvid, name)
+        for target in targets:
+            guard.bump_at(cfg, int(target.get("uid") or 0))
+        real = getattr(result, "mentioned_names", None) or []
+        log.info(
+            "按指令在 %s 下 @ 了 %s（真 @ 上 %s 个：%s）",
+            bvid, "、".join(names), len(real), "、".join(real) or "无",
+        )
     else:
         log.warning("按指令 @ 失败（%s）：%s", bvid, result.reason)
 
@@ -927,7 +1131,7 @@ def _reply_tick(cfg: cfgmod.Config, client: Client, use_ai: bool) -> None:
         )
         if not text:
             continue
-        res = reply_dom.reply(cfg, bvid=item["bvid"], target_rpid=item["rpid"], text=text, root_text=item.get("my_comment", ""))
+        res = _reply_their(client, cfg, item, text)
         if not res.ok:
             tries = replies.bump_attempt(cfg, item["rpid"])
             log.warning("楼中楼回复失败（第 %s 次）：%s", tries, res.reason)
@@ -985,7 +1189,7 @@ def _reply_tick(cfg: cfgmod.Config, client: Client, use_ai: bool) -> None:
         )
         if not text:
             continue
-        res = reply_dom.reply(cfg, bvid=item["bvid"], target_rpid=item["rpid"], text=text, root_text=item.get("my_comment", ""))
+        res = _reply_their(client, cfg, item, text)
         if not res.ok:
             tries = replies.bump_attempt(cfg, item["rpid"])
             log.warning("回陌生人失败（第 %s 次）：%s", tries, res.reason)

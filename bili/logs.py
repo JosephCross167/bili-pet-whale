@@ -41,7 +41,14 @@ class _RedactFilter(logging.Filter):
         return True
 
 
-def setup(log_dir: Path, level: str = "INFO", *, console: bool = True) -> logging.Logger:
+def setup(
+    log_dir: Path,
+    level: str = "INFO",
+    *,
+    console: bool = True,
+    filename: str = "bilipet.log",
+) -> logging.Logger:
+    """初始化日志（支持指定文件名以避免多进程日志轮转冲突）。"""
     log_dir.mkdir(parents=True, exist_ok=True)
     root = logging.getLogger("bilipet")
     root.setLevel(getattr(logging, level.upper(), logging.INFO))
@@ -56,7 +63,7 @@ def setup(log_dir: Path, level: str = "INFO", *, console: bool = True) -> loggin
     # 常驻进程会跨天，所以不能用「启动那天」当文件名：午夜自动切分。
     # 结果形如 bilipet.log（今天）+ bilipet.log.2026-10-26（昨天），保留 7 天。
     file_handler = TimedRotatingFileHandler(
-        log_dir / "bilipet.log",
+        log_dir / filename,
         when="midnight",
         backupCount=7,
         encoding="utf-8",
