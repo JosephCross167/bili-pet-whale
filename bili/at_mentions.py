@@ -32,24 +32,61 @@ BV_RE = re.compile(r"BV[0-9A-Za-z]{10}")
 LIKE_WORDS = ("点个赞", "点赞", "赞一下", "点一下赞")
 RECOMMEND_WORDS = ("类似", "推荐", "还有没有", "相关的")
 
+# 「来看这个」「这是你吗」——是分享，不是派活。
+WATCH_WORDS = (
+    "来看", "看看", "看这个", "看完", "瞧瞧",
+    "这是你吗", "像你", "是不是你", "你最喜欢的",
+    "分享", "给你看",
+)
+
+# 把称呼直接绑定到 config 里的固定 uid，不依赖 B 站 @ 补全。
+ALIAS_RULES = (
+    ("管理员", "admin_uid"),
+    ("主人", "admin_uid"),
+)
+
+
+def alias_uid(cfg: cfgmod.Config, text: str) -> int:
+    """把「管理员 / 主人」换成 config 里绑定的 uid；认不出返回 0。"""
+    for word, field in ALIAS_RULES:
+        if word in (text or ""):
+            uid = int(getattr(cfg.targets, field, 0) or 0)
+            if uid:
+                return uid
+    return 0
+
 
 def _seen_path(cfg: cfgmod.Config):
     return cfg.paths.state / "at_seen.json"
 
 
-def parse(text: str, default_bvid: str = "") -> tuple[int | None, str]:
-    """从一句话里解析 (目标 uid, 视频 bvid)。"""
-    uid = None
-    match = UID_RE.search(text or "")
-    if match:
+def parse(text: str, default_bvid: str = "", cfg: cfgmod.Config | None = None) -> tuple[int | None, str]:
+    """从一句话里解析 (目标 uid, 视频 bvid)。uid 只认数字或绑定称呼，不猜昵称。"""
+    uids, bvid = parse_all(text, default_bvid, cfg)
+    return (uids[0] if uids else None), bvid
+
+
+def parse_all(
+    text: str, default_bvid: str = "", cfg: cfgmod.Config | None = None
+) -> tuple[list[int], str]:
+    """从一句话里解析出所有 uid 和 bvid。"""
+    uids: list[int] = []
+    for match in UID_RE.finditer(text or ""):
         uid = int(match.group(1))
-    elif "@" in (text or "") or "艾特" in (text or ""):
-        bare = BARE_UID_RE.search(text or "")
-        if bare:
-            uid = int(bare.group(1))
+        if uid not in uids:
+            uids.append(uid)
+    if not uids and ("@" in (text or "") or "艾特" in (text or "")):
+        for match in BARE_UID_RE.finditer(text or ""):
+            uid = int(match.group(1))
+            if uid not in uids:
+                uids.append(uid)
+    if not uids and cfg is not None:
+        alias = alias_uid(cfg, text)
+        if alias:
+            uids.append(alias)
 
     bvid_match = BV_RE.search(text or "")
-    return uid, (bvid_match.group(0) if bvid_match else default_bvid)
+    return uids, (bvid_match.group(0) if bvid_match else default_bvid)
 
 
 def wants_like(text: str) -> bool:
@@ -58,6 +95,11 @@ def wants_like(text: str) -> bool:
 
 def wants_recommend(text: str) -> bool:
     return any(word in (text or "") for word in RECOMMEND_WORDS)
+
+
+def wants_watch(text: str) -> bool:
+    """对方是想让我看这条视频，还是在派活？"""
+    return any(word in (text or "") for word in WATCH_WORDS)
 
 
 MAX_ATTEMPTS = 3
@@ -75,7 +117,8 @@ def mark(cfg: cfgmod.Config, item_id: str, ok: bool) -> None:
     entry["at"] = int(time.time())
     data[str(item_id)] = entry
     atomic_write_json(
-        _seen_path(cfg), dict(sorted(data.items(), key=lambda kv: -int(kv[1].get("at", 0) if isinstance(kv[1], dict) else kv[1]))[:300])
+        _seen_path(cfg),
+        dict(sorted(data.items(), key=lambda kv: -int(kv[1].get("at", 0) if isinstance(kv[1], dict) else kv[1]))[:300]),
     )
 
 
@@ -104,6 +147,7 @@ def collect(cfg: cfgmod.Config, client: Client) -> list[dict]:
         body = item.get("item") or {}
         mid = int(user.get("mid") or 0)
         uri = body.get("uri") or ""
+        # 不读 body["at_details"]：它是 B 站补全结果，同昵称可能命中陌生人；只认数字 uid。
         out.append(
             {
                 "id": key,
@@ -112,6 +156,7 @@ def collect(cfg: cfgmod.Config, client: Client) -> list[dict]:
                 # 评论正文在 source_content；title 是视频标题
                 "text": (body.get("source_content") or body.get("title") or "").strip(),
                 "bvid": uri.rsplit("/", 1)[-1] if "/" in uri else "",
+                "aid": int(body.get("subject_id") or 0),
                 "comment_rpid": body.get("source_id"),
                 "root_rpid": int(body.get("root_id") or 0),
                 "is_root_comment": not int(body.get("root_id") or 0),

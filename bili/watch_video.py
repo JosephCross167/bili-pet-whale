@@ -67,6 +67,9 @@ def watch(cfg: cfgmod.Config, bvid: str, *, seconds: int = 45) -> WatchResult:
                 ),
             )
             context.add_cookies(_cookies(cfg))
+            # 卡死兜底：任何等待超过 1 分钟就抛异常，别把主循环一起拖住
+            context.set_default_timeout(60_000)
+            context.set_default_navigation_timeout(60_000)
 
             # 把 playurl 请求的清晰度压到最低，省流量
             def _downgrade(route, request):

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import os
 import pathlib
+import time
 from dataclasses import dataclass
 
 from . import config as cfgmod
@@ -160,6 +161,7 @@ class ReplyResult:
     rpid: int | None = None
     reason: str = ""
     screenshot: str = ""
+    mentioned: bool = False
 
 
 def _cookies(cfg: cfgmod.Config) -> list[dict]:
@@ -202,7 +204,116 @@ def _click_handle(page, rpid, want) -> str:
         return f"error:{type(exc).__name__}"
 
 
-def _type_into(page, rpid, text) -> str:
+FIND_AT_POPUP = """
+() => {
+  const all = [];
+  const scan = (root) => {
+    root.querySelectorAll('*').forEach(el => {
+      if (el.shadowRoot) scan(el.shadowRoot);
+      all.push(el);
+    });
+  };
+  scan(document);
+  const out = [];
+  for (const el of all) {
+    if (el.tagName !== 'BILI-COMMENT-MENTION-POPOVER' || !el.shadowRoot) continue;
+    const r = el.getBoundingClientRect();
+    if (r.width < 50 || r.height < 20) continue;
+    el.shadowRoot.querySelectorAll('*').forEach(x => {
+      if (x.children.length) return;
+      const t = (x.textContent || '').trim();
+      if (t && t.length < 40) out.push(t);
+    });
+  }
+  return out.join(' | ');
+}
+"""
+
+
+FIND_AT_CANDIDATE = """
+(name) => {
+  const all = [];
+  const scan = (root) => {
+    root.querySelectorAll('*').forEach(el => {
+      if (el.shadowRoot) scan(el.shadowRoot);
+      all.push(el);
+    });
+  };
+  scan(document);
+  for (const pop of all) {
+    if (pop.tagName !== 'BILI-COMMENT-MENTION-POPOVER' || !pop.shadowRoot) continue;
+    const r = pop.getBoundingClientRect();
+    if (r.width < 50 || r.height < 20) continue;
+    for (const x of pop.shadowRoot.querySelectorAll('*')) {
+      if (x.children.length) continue;
+      if ((x.textContent || '').trim() !== name) continue;
+      const b = x.getBoundingClientRect();
+      if (b.width < 5 || b.height < 5) continue;
+      return {ok: true, x: Math.round(b.left + b.width / 2), y: Math.round(b.top + b.height / 2)};
+    }
+  }
+  return {ok: false};
+}
+"""
+
+
+HAS_MENTION = """
+() => {
+  const all = [];
+  const scan = (root) => {
+    root.querySelectorAll('*').forEach(el => {
+      if (el.shadowRoot) scan(el.shadowRoot);
+      all.push(el);
+    });
+  };
+  scan(document);
+  const out = [];
+  for (const ed of all) {
+    if (!ed.getAttribute || ed.getAttribute('contenteditable') !== 'true') continue;
+    if (!ed.offsetWidth && !ed.offsetHeight) continue;
+    for (const el of ed.querySelectorAll('span.mention')) {
+      out.push({uid: el.getAttribute('data-uid'), name: el.getAttribute('data-uname')});
+    }
+  }
+  return out;
+}
+"""
+
+
+def _type_mention(page, name: str) -> bool:
+    """输入 @昵称，等补全框出现，**点击**候选，让 B 站插入 at 节点。
+
+    踩过的坑：
+    - 补全框是 `BILI-COMMENT-MENTION-POPOVER` 自定义元素，候选在它的 shadowRoot 里，
+      `innerText` 拿不到，必须读 shadowRoot 的 `textContent`；
+    - **按 Enter 只会换行，不会插入 at 节点** —— 必须用鼠标点候选那一行；
+    - 点成功后编辑器里会出现
+      `<span class="mention brt-hl" data-type="mention" data-uname="X" data-uid="N">`。
+    """
+    page.keyboard.type("@" + name, delay=90)
+    box = ""
+    hit: dict = {"ok": False}
+    deadline = time.monotonic() + 6.0
+    while time.monotonic() < deadline:
+        box = page.evaluate(FIND_AT_POPUP) or ""
+        if name in box:
+            hit = page.evaluate(FIND_AT_CANDIDATE, name) or {"ok": False}
+            if hit.get("ok"):
+                break
+        page.wait_for_timeout(400)
+    if not hit.get("ok"):
+        log.info("补全框里没有「%s」：%r", name, box[:80])
+        return False
+    page.mouse.click(hit["x"], hit["y"])
+    page.wait_for_timeout(900)
+    got = page.evaluate(HAS_MENTION) or []
+    if not any(m.get("uid") for m in got):
+        log.info("点了候选但没出现 at 节点：%r", got[:5])
+        return False
+    return True
+
+
+def _type_into(page, rpid, text, mention: str = "") -> str:
     handle = page.evaluate_handle(FIND_IN_REPLY, [str(rpid), "editor"])
     obj = handle.as_element()
     if obj is None:
@@ -217,13 +328,29 @@ def _type_into(page, rpid, text) -> str:
     try:
         element.click(timeout=5000)
         page.wait_for_timeout(300)
-        page.keyboard.type(text, delay=35)
+        if mention:
+            if not _type_mention(page, mention):
+                # @ 不上就退回纯文本：把 @昵称 写进正文。
+                # 这样对方收不到通知，但这条回复不会整个丢掉——比不发强。
+                page.keyboard.type("@" + mention + " " + text, delay=35)
+                return "typed_no_mention"
+            page.keyboard.type(" " + text, delay=35)
+        else:
+            page.keyboard.type(text, delay=35)
         return "typed"
     except Exception as exc:  # noqa: BLE001
         return f"error:{type(exc).__name__}"
 
 
-def reply(cfg: cfgmod.Config, *, bvid: str, target_rpid: int | str, text: str, root_text: str = "") -> ReplyResult:
+def reply(
+    cfg: cfgmod.Config,
+    *,
+    bvid: str,
+    target_rpid: int | str,
+    text: str,
+    root_text: str = "",
+    mention: str = "",
+) -> ReplyResult:
     text = " ".join(text.split())[:MAX_TEXT]
     if not text:
         return ReplyResult(reason="正文为空")
@@ -239,6 +366,9 @@ def reply(cfg: cfgmod.Config, *, bvid: str, target_rpid: int | str, text: str, r
         with sync_playwright() as pw:
             browser = pw.chromium.launch(channel="msedge", headless=True, args=["--mute-audio"])
             ctx = browser.new_context(locale="zh-CN", viewport={"width": 1280, "height": 900})
+            # 卡死兜底：任何等待超过 1 分钟就抛异常，别把主循环一起拖住
+            ctx.set_default_timeout(60_000)
+            ctx.set_default_navigation_timeout(60_000)
             ctx.add_cookies(_cookies(cfg))
             page = ctx.new_page()
 
@@ -277,8 +407,8 @@ def reply(cfg: cfgmod.Config, *, bvid: str, target_rpid: int | str, text: str, r
                 return ReplyResult(reason=f"点不到回复按钮（{opened}）", screenshot=str(shot))
             page.wait_for_timeout(1200)
 
-            typed = _type_into(page, target_rpid, text)
-            if typed != "typed":
+            typed = _type_into(page, target_rpid, text, mention=mention)
+            if typed not in ("typed", "typed_no_mention"):
                 page.screenshot(path=str(shot))
                 browser.close()
                 return ReplyResult(reason=f"输入失败（{typed}）", screenshot=str(shot))
@@ -293,8 +423,9 @@ def reply(cfg: cfgmod.Config, *, bvid: str, target_rpid: int | str, text: str, r
             return ReplyResult(reason=f"点不到发布（{sent}）", screenshot=str(shot))
         if posted.get("status") != 200:
             return ReplyResult(reason=f"发布请求 HTTP {posted.get('status')}", screenshot=str(shot))
-        log.info("楼中楼已回 %s", bvid)
-        return ReplyResult(ok=True, screenshot=str(shot))
+        at_ok = typed == "typed" and bool(mention)
+        log.info("楼中楼已回 %s%s", bvid, f"（并 @ 了 {mention}）" if at_ok else "")
+        return ReplyResult(ok=True, screenshot=str(shot), mentioned=at_ok)
     except Exception as exc:  # noqa: BLE001
         log.warning("楼中楼回复失败 %s：%s", bvid, type(exc).__name__)
         return ReplyResult(reason=f"{type(exc).__name__}")
@@ -312,6 +443,9 @@ def like_comment(cfg: cfgmod.Config, *, bvid: str, target_rpid: int | str) -> Re
         with sync_playwright() as pw:
             browser = pw.chromium.launch(channel="msedge", headless=True, args=["--mute-audio"])
             ctx = browser.new_context(locale="zh-CN", viewport={"width": 1280, "height": 900})
+            # 卡死兜底：任何等待超过 1 分钟就抛异常，别把主循环一起拖住
+            ctx.set_default_timeout(60_000)
+            ctx.set_default_navigation_timeout(60_000)
             ctx.add_cookies(_cookies(cfg))
             page = ctx.new_page()
             page.goto(
@@ -357,18 +491,18 @@ FIND_ROOT_THREAD = """
 
   for (const t of threads) {
     if (!deep(t).includes(rootText)) continue;
-    const nodes = [];
-    const collect = (r) => {
+    // 2026-11 改版后按钮没有文字了：根评论的「回复」是 #reply 里的 button，
+    // 递归进 shadowRoot 按文档顺序找第一个（根评论在前，楼中楼在后）
+    let btn = null;
+    const findReply = (r) => {
       r.querySelectorAll('*').forEach(el => {
-        nodes.push(el);
-        if (el.shadowRoot) collect(el.shadowRoot);
+        if (!btn && el.id === 'reply') btn = el.querySelector('button') || el;
+      });
+      r.querySelectorAll('*').forEach(el => {
+        if (!btn && el.shadowRoot) findReply(el.shadowRoot);
       });
     };
-    collect(t);
-    if (t.shadowRoot) collect(t.shadowRoot);
-    const btn = nodes.find(
-      e => (e.innerText || '').trim() === '回复' && e.children.length === 0
-    );
+    if (t.shadowRoot) findReply(t.shadowRoot);
     if (btn) return {status: 'ok', el: btn};
     return {status: 'no_button'};
   }
@@ -377,7 +511,14 @@ FIND_ROOT_THREAD = """
 """
 
 
-def reply_root(cfg: cfgmod.Config, *, bvid: str, root_text: str, text: str) -> ReplyResult:
+def reply_root(
+    cfg: cfgmod.Config,
+    *,
+    bvid: str,
+    root_text: str,
+    text: str,
+    mention: str = "",
+) -> ReplyResult:
     """回顶层评论：点它自己的「回复」，发出去就是楼中楼，而不是另起一条。"""
     text = " ".join(text.split())[:MAX_TEXT]
     needle = " ".join((root_text or "").split())[:16]
@@ -397,6 +538,9 @@ def reply_root(cfg: cfgmod.Config, *, bvid: str, root_text: str, text: str) -> R
         with sync_playwright() as pw:
             browser = pw.chromium.launch(channel="msedge", headless=True, args=["--mute-audio"])
             ctx = browser.new_context(locale="zh-CN", viewport={"width": 1280, "height": 900})
+            # 卡死兜底：任何等待超过 1 分钟就抛异常，别把主循环一起拖住
+            ctx.set_default_timeout(60_000)
+            ctx.set_default_navigation_timeout(60_000)
             ctx.add_cookies(_cookies(cfg))
             page = ctx.new_page()
 
@@ -444,7 +588,15 @@ def reply_root(cfg: cfgmod.Config, *, bvid: str, root_text: str, text: str) -> R
                 return ReplyResult(reason="点开回复后没出现编辑器", screenshot=str(shot))
 
             edit_el.click(timeout=5000)
-            page.keyboard.type(text, delay=35)
+            at_ok = False
+            if mention:
+                at_ok = _type_mention(page, mention)
+                if at_ok:
+                    page.keyboard.type(" " + text, delay=35)
+                else:
+                    page.keyboard.type("@" + mention + " " + text, delay=35)
+            else:
+                page.keyboard.type(text, delay=35)
             page.wait_for_timeout(700)
 
             send = page.evaluate_handle(SEND_EL)
@@ -458,8 +610,9 @@ def reply_root(cfg: cfgmod.Config, *, bvid: str, root_text: str, text: str) -> R
 
         if posted.get("status") != 200:
             return ReplyResult(reason=f"发布请求 HTTP {posted.get('status')}", screenshot=str(shot))
-        log.info("楼中楼已回（顶层评论）%s rpid=%s", bvid, posted.get("rpid"))
-        return ReplyResult(ok=True, rpid=posted.get("rpid"), screenshot=str(shot))
+        log.info("楼中楼已回（顶层评论）%s rpid=%s%s", bvid, posted.get("rpid"),
+                 f"（并 @ 了 {mention}）" if at_ok else "")
+        return ReplyResult(ok=True, rpid=posted.get("rpid"), screenshot=str(shot), mentioned=at_ok)
     except Exception as exc:  # noqa: BLE001
         log.warning("楼中楼（顶层）失败 %s：%s", bvid, type(exc).__name__)
         return ReplyResult(reason=f"{type(exc).__name__}")

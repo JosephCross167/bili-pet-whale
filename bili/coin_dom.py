@@ -47,6 +47,9 @@ def coin(cfg: cfgmod.Config, bvid: str, *, count: int = 1) -> CoinResult:
         with sync_playwright() as pw:
             browser = pw.chromium.launch(channel="msedge", headless=True, args=["--mute-audio"])
             ctx = browser.new_context(locale="zh-CN", viewport={"width": 1280, "height": 900})
+            # 卡死兜底：任何等待超过 1 分钟就抛异常，别把主循环一起拖住
+            ctx.set_default_timeout(60_000)
+            ctx.set_default_navigation_timeout(60_000)
             ctx.add_cookies(_cookies(cfg))
             page = ctx.new_page()
             page.goto(f"https://www.bilibili.com/video/{bvid}/", wait_until="domcontentloaded", timeout=45000)

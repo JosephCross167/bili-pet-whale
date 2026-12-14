@@ -62,6 +62,12 @@ def _recent_comments(cfg: cfgmod.Config, days: int = KEEP_DAYS) -> list[dict]:
     return [item for item in (data.get("items") or []) if int(item.get("at") or 0) >= cutoff]
 
 
+def recent_mentions(cfg: cfgmod.Config, limit: int = 5) -> list[str]:
+    """最近 @ 人时正文说过的话（新的在前），用来避免每次都一个说法。"""
+    rows = [c for c in _recent_comments(cfg) if c.get("mentioned")]
+    return [str(c.get("text") or "")[:24] for c in reversed(rows[-limit:])]
+
+
 def _replied_path(cfg: cfgmod.Config):
     return cfg.paths.state / "replied.json"
 

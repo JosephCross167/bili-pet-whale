@@ -116,18 +116,19 @@ check("profile", "全不命中→neutral", profile_mod.classify(cfg, v3)["kind"]
 cfg = temp_cfg()
 with mock.patch.object(mentions, "name_of", return_value="张三"):
     ok, _ = mentions.add(None.__class__ and type("C", (), {"get_payload": lambda s, u, p: {"data": {"title": "t"}}})(),
-                         cfg, target_uid=123456, from_uid=cfg.targets.admin_uid)
+                         cfg, uids=[123456], from_uid=cfg.targets.admin_uid)
 check("mentions", "缺 BV 拒绝", not ok)
 class FakeClient:
     def get_payload(self, url, params=None):
         return {"data": {"title": "测试视频"}}
 with mock.patch.object(mentions, "name_of", return_value="张三"):
-    ok1, _ = mentions.add(FakeClient(), cfg, target_uid=111111, from_uid=cfg.targets.admin_uid, bvid="BV1xx411c7mD")
-    ok2, _ = mentions.add(FakeClient(), cfg, target_uid=111111, from_uid=cfg.targets.admin_uid, bvid="BV1xx411c7mD")
-    ok3, _ = mentions.add(FakeClient(), cfg, target_uid=222222, from_uid=cfg.targets.admin_uid, bvid="BV1xx411c7mD")
-    ok4, _ = mentions.add(FakeClient(), cfg, target_uid=333333, from_uid=cfg.targets.admin_uid, bvid="BV1xx411c7mD")
-check("mentions", "重复 UID 拒绝", ok1 and not ok2)
-check("mentions", "每日 2 条上限", ok1 and ok3 and not ok4)
+    ok1, _ = mentions.add(FakeClient(), cfg, uids=[111111], from_uid=cfg.targets.admin_uid, bvid="BV1xx411c7mD")
+    ok2, _ = mentions.add(FakeClient(), cfg, uids=[111111], from_uid=cfg.targets.admin_uid, bvid="BV1xx411c7mD")
+    for idx in range(1, mentions.MAX_BATCHES_PER_DAY):
+        mentions.add(FakeClient(), cfg, uids=[200000 + idx], from_uid=cfg.targets.admin_uid, bvid="BV1xx411c7mD")
+    ok_over, _ = mentions.add(FakeClient(), cfg, uids=[999999], from_uid=cfg.targets.admin_uid, bvid="BV1xx411c7mD")
+check("mentions", "同视频同人 12h 幂等拒绝", ok1 and not ok2)
+check("mentions", f"每日 {mentions.MAX_BATCHES_PER_DAY} 批上限", ok1 and not ok_over)
 (cfg.paths.state / "mention_tasks.json").write_text(
     json.dumps({"tasks": [{"uid": 1, "name": "x", "bvid": "BV1xx411c7mD", "expires_at": 0}]}), encoding="utf-8")
 check("mentions", "过期任务不消费", mentions.consume(cfg) is None)
