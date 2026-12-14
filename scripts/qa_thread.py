@@ -1,7 +1,12 @@
-"""楼中楼专项：发根评论 → 等索引 → 回复 → 验证 → 清理。"""
+"""楼中楼专项：发根评论 → 等索引 → 回复 → 验证 → 清理。
+
+用法：python scripts/qa_thread.py <BV号>
+也可通过环境变量 BILI_QA_BVID 指定。
+"""
 
 from __future__ import annotations
 
+import os
 import pathlib
 import sys
 import time
@@ -12,7 +17,10 @@ from bili import comment_dom, config, reply_dom
 from bili.client import API, Client
 from bili.store import read_json
 
-BV = "BV1LGpP6cEw5"
+BV = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("BILI_QA_BVID", "").strip()
+if not BV:
+    print("请传入测试视频 BV 号：python scripts/qa_thread.py <BV号>", file=sys.stderr)
+    raise SystemExit(2)
 cfg = config.load()
 cookies = (read_json(cfg.paths.state / "cookies.json", {}) or {}).get("cookies") or {}
 client = Client(cookies)

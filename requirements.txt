@@ -5,3 +5,5 @@
 requests>=2.31
 segno>=1.6
 tzdata>=2024.1      # Windows 上 zoneinfo 缺 IANA 数据库，需要这个包
+playwright>=1.40    # 浏览器 DOM 发评论 / 楼中楼 / 投币 / 图文动态
+Pillow>=10.0        # 图文动态上传前图片压缩转码

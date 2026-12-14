@@ -1,7 +1,12 @@
-"""联网 QA（只读）：验证各接口在当前账号下可用、字段齐全。"""
+"""联网 QA（只读）：验证各接口在当前账号下可用、字段齐全。
+
+用法：python scripts/qa_online.py [BV号]
+不传参数时也可通过环境变量 BILI_QA_BVID 指定用于探测详情的视频。
+"""
 
 from __future__ import annotations
 
+import os
 import pathlib
 import sys
 
@@ -21,7 +26,7 @@ def check(api: str, case: str, ok: bool, detail: str = "") -> None:
 cfg = config.load()
 cookies = (read_json(cfg.paths.state / "cookies.json", {}) or {}).get("cookies") or {}
 client = Client(cookies)
-MY_VIDEO = "BV1LGpP6cEw5"  # 你自己投稿的视频，用于只读探测
+MY_VIDEO = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("BILI_QA_BVID", "").strip()
 
 # 1. 登录态
 try:
@@ -43,6 +48,10 @@ except Exception as exc:  # noqa: BLE001
 
 # 3. 视频详情 / 字幕
 try:
+    if not MY_VIDEO and pool:
+        MY_VIDEO = pool[0].bvid
+    if not MY_VIDEO:
+        raise ValueError("未指定测试 BV 号且推荐流为空")
     v = video.detail(client, MY_VIDEO)
     check("video", "详情可取", bool(v.title), v.title[:20])
     t = video.transcript(client, MY_VIDEO)

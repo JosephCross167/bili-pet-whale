@@ -18,9 +18,18 @@ from brain import profile as profile_mod
 
 
 def temp_cfg():
-    """复制一份真实配置，但把所有路径指到临时目录。"""
-    base = config.load()
+    """复制一份真实配置到临时目录并注入测试占位 secrets，不依赖本机 secrets.toml。"""
     tmp = pathlib.Path(tempfile.mkdtemp(prefix="bili-test-"))
+    (tmp / "config.toml").write_text(
+        (config.ROOT / "config.toml").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    (tmp / "secrets.toml").write_text(
+        '[account]\nuid = 100001\nname = "test_pet"\n\n'
+        '[targets]\nadmin_uid = 200002\nreport_mail = "test@example.com"\n',
+        encoding="utf-8",
+    )
+    base = config.load(tmp)
     return dataclasses.replace(
         base,
         paths=dataclasses.replace(base.paths, state=tmp, logs=tmp, reports=tmp),

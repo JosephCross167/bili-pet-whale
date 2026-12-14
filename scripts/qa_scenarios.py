@@ -23,8 +23,17 @@ def check(scene: str, ok: bool, detail: str = "") -> None:
 
 
 def temp_cfg():
-    base = config.load()
     tmp = pathlib.Path(tempfile.mkdtemp(prefix="qa-scene-"))
+    (tmp / "config.toml").write_text(
+        (config.ROOT / "config.toml").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    (tmp / "secrets.toml").write_text(
+        '[account]\nuid = 100001\nname = "test_pet"\n\n'
+        '[targets]\nadmin_uid = 200002\nreport_mail = "test@example.com"\n',
+        encoding="utf-8",
+    )
+    base = config.load(tmp)
     return dataclasses.replace(
         base, paths=dataclasses.replace(base.paths, state=tmp, logs=tmp, reports=tmp)
     )
@@ -117,7 +126,7 @@ with mock.patch.object(seed, "search", return_value=[{"bvid": "BV1xx411c7mD", "t
 check("seed 跳过已看过的", picked == [], str(picked))
 
 # 8. 楼中楼失败不退回顶层评论（用户明确要求）
-src = pathlib.Path(__file__).resolve().parents[1].read_text(encoding="utf-8")
+src = (pathlib.Path(__file__).resolve().parents[1] / "runner.py").read_text(encoding="utf-8")
 check("楼中楼失败不回退", "reply_dom.reply_root(" not in src.split("def _reply_tick")[1].split("def _comment_tick")[0])
 
 # 9. 情绪极值下的语气分档
@@ -138,4 +147,6 @@ print("-" * 74)
 for scene, res, detail in results:
     print(f"{scene:<34}{res:<6}{detail}")
 print("-" * 74)
-print(f"共 {len(results)} 项，失败 {sum(1 for r in results if r[1] == 'FAIL')} 项")
+fails = sum(1 for r in results if r[1] == "FAIL")
+print(f"共 {len(results)} 项，失败 {fails} 项")
+raise SystemExit(1 if fails else 0)

@@ -13,7 +13,7 @@ from bili.store import read_json
 from brain import speak as speak_mod
 
 MAX_ITEMS = 8
-ALREADY = {322318852080}  # 之前手工回过的
+ALREADY: set[int] = set()  # 可按需填入已手工回过的 rpid
 
 cfg = config.load()
 cookies = (read_json(cfg.paths.state / "cookies.json", {}) or {}).get("cookies") or {}
