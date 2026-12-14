@@ -232,7 +232,7 @@ def post_dynamic(
     """
     if not confirm:
         raise ActionRefused("post_dynamic 需要 confirm=True")
-    text = " ".join((text or "").split())[:200]
+    text = " ".join((text or "").split())[:400]
     if not text:
         raise ActionRefused("动态正文为空")
     if LINK_RE_DYNAMIC.search(text):

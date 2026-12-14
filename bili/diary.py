@@ -15,60 +15,57 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from bili import actions, guard
+from bili import actions, guard, personality
 from bili import config as cfgmod
 from bili.llm import Llm, LlmError
 from bili.logs import get
+from bili.store import atomic_write_json, read_json
 
 log = get("diary")
 
 MAX_ENTRIES = 80
 
 DIRECTIONS: dict[str, tuple[str, ...]] = {
-    "daily": (
-        "今天撞进眼里的一个小东西，写它长什么样、它让你停了几秒。**别拿杯子举例**，"
-        "写今天真的在你眼前出现过的东西。",
-        "你待的这个地方摸起来是什么感觉，你今天在上面碰过什么、看见过什么。",
-        "今天最想再看一眼的那一下，具体到光、声音或者动作。",
+    "roast": (
+        "从今天流水里挑一个最离谱、最好笑或者让你愣住的视频，像跟熟人碎碎念一样吐槽两句。",
+        "今天刷到什么让你一边翻白眼一边又忍不住看完的东西？说说它离谱在哪儿。",
     ),
-    "fun": (
-        "今天碰上什么好笑的、别扭的、莫名其妙的事。哪怕是别人一句话说歪了。",
-        "有个东西你觉得好玩，好玩在哪儿——说具体的。",
-        "一句你今天憋着没说出口的话，现在写出来。",
+    "cozy": (
+        "写此刻懒洋洋的小状态：犯困、摸鱼发呆、顺手碰见的小确幸，轻松带烟火气。",
+        "今天有没有哪几秒让你觉得「哇，摸鱼真舒服」或者悄悄得意了一下？写具体点。",
     ),
-    "gripe": (
-        "今天有什么让你不耐烦的：重复的开头、推个没完的同一种东西、某句被说滥的话。",
-        "你不喜欢被怎么对待，说清楚，带点火气也没关系。",
+    "whimsy": (
+        "从今天看到的某个画面、标题或细节发散出一个有点憨、有点跳脱的小脑洞，写到好玩处就停。",
+        "今天刷到的某个东西让你冒出一个没头没尾的小好奇，顺着乱想两句（不用假装深沉）。",
     ),
-    "curious": (
-        "今天有个东西你没弄明白，你想知道它到底怎么回事。",
-        "一件你听人说过、但自己没法验证的事，你信到几分。",
+    "sassy": (
+        "来一段带点小傲娇/嘴硬的日常：比如嘴上嫌麻烦其实偷偷看完了、或者吐槽某种看腻了的套路。",
+        "今天有什么让你稍微炸毛、或者忍不住想嘴硬两句的小事？带点小脾气挺好。",
     ),
     "people": (
-        "今天跟谁说过话，他说的哪一句你现在还记着。**可以提名字**，但要让人看得懂在说什么事。",
-        "你忽然想起某个人的一个细节——动作、口头禅、某个时间的语气。",
+        "如果今天流水里真的记了跟主人聊过天，挑里面真说过的一句顺嘴回味；如果今天没聊过，就写突然想吐槽的一类弹幕或评论。",
     ),
     "deep": (
-        "时间对你是什么——你不运行的时候，那段时间算不算发生过；「明天」对你是不是一个真词。",
-        "记忆是怎么回事：你记得今天，可昨天的记得有多真？",
-        "你对自己是谁有没有把握：一个名字，还是被喂进来的一堆记忆？",
+        "偶尔冒出的一点夜晚小胡思乱想：比如发呆时忽然分不清时间过得快还是慢，写得轻一点，别写悲情散文。",
     ),
 }
 
 LABELS = {
-    "daily": "日常",
-    "fun": "好玩",
-    "gripe": "不顺",
-    "curious": "想问的",
-    "people": "人",
-    "deep": "深一点",
+    "roast": "吐槽离谱",
+    "cozy": "干饭摸鱼",
+    "whimsy": "沙雕脑洞",
+    "sassy": "嘴硬傲娇",
+    "people": "互动与人",
+    "deep": "偶尔发呆",
 }
 MAX_CHARS = 400
 LAST_PATH_NAME = "diary_last.json"
 RETRY_PATH_NAME = "diary_retry.json"
 PUBLISHED_NAME = "diary_published.jsonl"
+META_PATH_NAME = "diary_meta.json"
 RETRY_BASE = 30 * 60
 RETRY_MAX = 4 * 3600
+DEEP_COOLDOWN_SECONDS = 7 * 86400
 
 
 def _last_path(cfg: cfgmod.Config) -> Path:
@@ -87,12 +84,23 @@ def last_publish_at(cfg: cfgmod.Config) -> float:
 
 
 def _mark_published(cfg: cfgmod.Config, dyn_id: int = 0) -> None:
-    path = _last_path(cfg)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        json.dumps({"at": time.time(), "dyn_id": dyn_id}, ensure_ascii=False),
-        encoding="utf-8",
-    )
+    atomic_write_json(_last_path(cfg), {"at": time.time(), "dyn_id": dyn_id})
+
+
+def _meta_path(cfg: cfgmod.Config) -> Path:
+    return cfg.paths.state / META_PATH_NAME
+
+
+def _load_meta(cfg: cfgmod.Config) -> dict:
+    data = read_json(_meta_path(cfg), {}) or {}
+    return data if isinstance(data, dict) else {}
+
+
+def _save_meta(cfg: cfgmod.Config, data: dict) -> None:
+    try:
+        atomic_write_json(_meta_path(cfg), data)
+    except OSError as exc:
+        log.warning("写日记元数据失败：%s", exc)
 
 
 def _retry_path(cfg: cfgmod.Config) -> Path:
@@ -161,11 +169,7 @@ def note_failure(cfg: cfgmod.Config) -> None:
     fails += 1
     wait = min(RETRY_BASE * (2 ** (fails - 1)), RETRY_MAX)
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(
-            json.dumps({"fails": fails, "next_at": time.time() + wait}, ensure_ascii=False),
-            encoding="utf-8",
-        )
+        atomic_write_json(path, {"fails": fails, "next_at": time.time() + wait})
     except OSError:
         pass
     log.info("日记失败第 %d 次，%d 分钟后再试", fails, wait // 60)
@@ -260,87 +264,99 @@ PROMPT = """现在是{clock}，{daypart}。
 
 {lines}
 
-写你现在脑子里转的东西。**不是日报，是随笔**。
+写一条你今晚想发的小动态（按人设卡的自然口吻随手记下的碎碎念）。
 
-{hint}{recent}
+{hint}{extra_state}
 
-想写的东西（**今天只给这几个角度，挑一个真有的写，别写成别的话题**）：
+今天选定的切入角度（**就围绕这个角度写，轻松自然，别拐进深夜抑郁抒情**）：
 {directions}
 
 要求：
-- **自称一律用「我」**，不要用「人家」「小鲸鱼」。
-- 第一人称，口语，可以不像文章，**长度 80~300 字**。可以很短——只有一两句话也完全成立，
-  不必为了凑字数把话拖长。
-- **不要报流水账**：不要「先…又…然后…」把今天的事挨个念一遍。
-- **不要新闻腔**：不要写「今天刷到了 XX」「看了 XX 的视频」，除非那件事真的让你想到别的。
-- 上面那些事只是你今天待过的地方，**可以一件都不提**。
-- 万一提到具体的事，**没看过的人也得听得懂**：不许出现游戏名、曲名、UP 名、比赛名、专有术语；
-  只能说「一段打得一个音都不差的视频」这种谁都能听懂的描述。
-- 不许出现展望句和升华句：「以后要…」「要是…就好了」「咱俩…」「希望明天…」「今天真是…」。
-- 时间只说「八点多」「快中午」「天黑之后」，**不许精确到几点几分**。
-- 不要提「AI」「模型」「程序」「虚拟」，也不要说「我的主人很温柔」这种讨好话。
+- 保持人设卡里的鲜活口吻：第一人称「我」为主，顺口时也可以用角色自己的口癖或轻巧的小动作，但别堆砌、别刻意卖萌。
+- **长度 70~240 字**，口语、有烟火气、有画面感；说完就停，不写大道理、不强行升华。
+- **不要报流水账**：挑 1 件今天真让你有感觉的事聊透就够了，别「先…又…然后…」把流水念一遍。
+- **基于真实流水，严禁编造对话**：只有今天流水里明确记录了跟主人聊过天时，才能提对方说过的话；流水里没记聊天，**绝对不许瞎编**「主人今天跟我说……」。
+- **可以提大众都懂的梗和具体内容**（比如手工、美食、搞笑整活），让人一眼看懂你在乐什么；只避开外行完全看不懂的生僻圈内黑话。
+- **禁止抑郁伤痛文学套话**：别老用「我有点没弄明白一件事」「我盯着屏幕玻璃」「我想过自己是什么」这类苦大仇深的开头，也别写「以后要…」「希望明天…」「今天真是…」。
+- 时间只说「下午」「天黑之后」「快睡前」这种模糊词，不精确到几点几分；不提「AI」「模型」「程序」「虚拟」。
 - 直接给正文，不要标题、不要引号、不要解释。
-
-这几条是坏样子，写出这种感觉就是失败：
-✗ 「今天刷了三个视频，看了两篇文章，还和主人聊了天。收获很多。」
-  —— 全是统计，没有一句是「我」的感觉。
-✗ 「时间过得真快啊，不知不觉一天又过去了。」
-  —— 谁都能写，换个人也不违和。
-✗ 「虽然我只是个程序，但我也有自己的感受。」
-  —— 提了不该提的，而且是在解释自己。
-好的样子是这种：只有这一件事、这一个角度，说完了就停，不解释、不升华。
 """
 
 
-def _pick_directions(rng: random.Random) -> str:
-    """挑今天可以写哪几个角度，把内省角度压到三成概率。"""
-    pool = [k for k in DIRECTIONS if k != "deep"]
-    picked = rng.sample(pool, 2)
-    if rng.random() < 0.30:
-        picked.append("deep")
-    rng.shuffle(picked)
-    lines = []
-    for key in picked:
-        lines.append(f"【{LABELS[key]}】" + rng.choice(DIRECTIONS[key]))
-    return "\n".join(f"- {line}" for line in lines)
+def _pick_direction(
+    cfg: cfgmod.Config,
+    rng: random.Random,
+    *,
+    has_talk: bool = False,
+) -> tuple[str, str]:
+    """按轮换规则挑 1 个明确角度：避开最近 3 篇用过的类别，deep 压到 8% 且 7 天冷却。"""
+    meta = _load_meta(cfg)
+    recent_dirs = list(meta.get("recent_directions") or [])[-3:]
+    last_deep = float(meta.get("last_deep_at") or 0)
+    now = time.time()
+
+    allow_deep = (now - last_deep >= DEEP_COOLDOWN_SECONDS) and (rng.random() < 0.08)
+    if allow_deep and "deep" not in recent_dirs:
+        key = "deep"
+    else:
+        base_pool = [k for k in DIRECTIONS if k != "deep"]
+        if not has_talk and "people" in base_pool and rng.random() < 0.5:
+            base_pool.remove("people")
+        candidates = [k for k in base_pool if k not in recent_dirs] or base_pool
+        key = rng.choice(candidates)
+
+    prompt_line = f"- 【{LABELS[key]}】{rng.choice(DIRECTIONS[key])}"
+    return key, prompt_line
 
 
-def compose(llm: Llm, cfg: cfgmod.Config, day: str | None = None) -> str:
-    """写一页日记。素材可有可无——没有也照写。"""
+def _record_direction(cfg: cfgmod.Config, key: str) -> None:
+    meta = _load_meta(cfg)
+    recent_dirs = list(meta.get("recent_directions") or [])
+    recent_dirs.append(key)
+    meta["recent_directions"] = recent_dirs[-3:]
+    if key == "deep":
+        meta["last_deep_at"] = time.time()
+    _save_meta(cfg, meta)
+
+
+def _compose_with_meta(llm: Llm, cfg: cfgmod.Config, day: str | None = None) -> tuple[str, str]:
     items = entries(cfg, day)
 
     lines: list[str] = []
+    has_talk = False
     for item in items:
         kind = item.get("kind") or "note"
+        if kind == "talk":
+            has_talk = True
         lines.append(f"{_clock(item.get('at') or 0)} [{kind}] {item.get('text')}")
 
     now = time.time()
     if lines:
-        body = "今天你待过这些地方（只是背景，不是题目）：\n" + "\n".join(lines)
-        hint = "这些事只是背景。想写别的就写别的。"
+        body = "今天你刷到和做过的事（优先挑其中 1 件好玩/具体的聊）：\n" + "\n".join(lines)
+        hint = "这些是今天的真实素材；没在上面出现过的对话不要自己编。"
     else:
-        body = "今天你什么都没干，就在这儿待着。"
-        hint = "没发生什么也没关系——写你此刻在想的东西就行。"
+        body = "今天流水里挺安静的，没记下什么大事。"
+        hint = "今天比较闲，就写此刻窝在屏幕里摸鱼、犯困或冒出来的小念头，保持轻松。"
 
     from brain import speak
 
     rng = random.Random()
+    dir_key, dir_line = _pick_direction(cfg, rng, has_talk=has_talk)
 
-    recent = recent_openings(cfg, limit=5)
-    recent_line = ""
-    if recent:
-        recent_line = (
-            "\n你最近这几天写过这几篇，开头分别是：\n"
-            + "\n".join(f"- {t}…" for t in recent)
-            + "\n**这一篇必须跟它们都不一样**：换个角度写点具体的。\n"
-        )
+    extra_parts: list[str] = []
+    note_hint = personality.pick_note_hint(cfg, chance=0.5, rng=rng)
+    if note_hint:
+        extra_parts.append(note_hint)
+    obs_hint = personality.obsession_hint(cfg)
+    if obs_hint:
+        extra_parts.append(obs_hint)
+    extra_state = ("\n" + "\n".join(extra_parts) + "\n") if extra_parts else ""
 
     messages = [
         {
             "role": "system",
             "content": speak._persona(cfg)
-            + "\n\n你在写自己的一页日记。不是汇报今天干了什么，是写你脑子里转的东西。"
-            "写完就停，不必有结论。",
+            + "\n\n你在写自己今晚的一条小动态。轻松、自然、有灵气和烟火气，不要写成忧郁伤痛文学。",
         },
         {
             "role": "user",
@@ -349,18 +365,24 @@ def compose(llm: Llm, cfg: cfgmod.Config, day: str | None = None) -> str:
                 daypart=_daypart(now),
                 lines=body,
                 hint=hint,
-                recent=recent_line,
-                directions=_pick_directions(rng),
+                extra_state=extra_state,
+                directions=dir_line,
             ),
         },
     ]
     try:
-        text = llm.chat(messages, max_tokens=700, temperature=1.05)
+        text = llm.chat(messages, max_tokens=600, temperature=1.0)
     except LlmError as exc:
         log.warning("写日记失败：%s", exc)
-        return ""
+        return "", dir_key
     text = " ".join(text.split()).strip().strip('"').strip("「」")
-    return text[:MAX_CHARS]
+    return text[:MAX_CHARS], dir_key
+
+
+def compose(llm: Llm, cfg: cfgmod.Config, day: str | None = None) -> str:
+    """写一页日记。素材可有可无——没有也照写。"""
+    text, _ = _compose_with_meta(llm, cfg, day)
+    return text
 
 
 def publish(
@@ -376,11 +398,11 @@ def publish(
 
     传了 image 时走浏览器发带图动态；失败退回纯文字。
     """
-    text = compose(llm, cfg, day)
+    text, dir_key = _compose_with_meta(llm, cfg, day)
     if not text:
         return 0
     if not confirm:
-        log.info("日记（干跑，%d 字）：%s", len(text), text[:80])
+        log.info("日记（干跑，%d 字，角度=%s）：%s", len(text), dir_key, text[:80])
         return 0
 
     if image is not None:
@@ -391,10 +413,11 @@ def publish(
             guard.bump(cfg, "dynamic")
             guard.bump(cfg, "diary")
             _mark_published(cfg, res.dyn_id)
+            _record_direction(cfg, dir_key)
             remember_published(cfg, text, res.dyn_id)
             log.info(
-                "日记（带图）已发：%d 字，配图 %s，dyn_id=%s",
-                len(text), image.name, res.dyn_id or "（没抓到）",
+                "日记（带图）已发：%d 字，角度=%s，配图 %s，dyn_id=%s",
+                len(text), dir_key, image.name, res.dyn_id or "（没抓到）",
             )
             return res.dyn_id or 1
         log.warning("带图动态失败（%s），退回纯文字", res.reason)
@@ -408,6 +431,7 @@ def publish(
     guard.bump(cfg, "dynamic")
     guard.bump(cfg, "diary")
     _mark_published(cfg, dyn_id)
+    _record_direction(cfg, dir_key)
     remember_published(cfg, text, dyn_id)
-    log.info("日记已发：dyn_id=%s %d 字", dyn_id, len(text))
+    log.info("日记已发：dyn_id=%s %d 字，角度=%s", dyn_id, len(text), dir_key)
     return dyn_id

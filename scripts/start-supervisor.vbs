@@ -1,4 +1,4 @@
-' 启动 supervisor（无窗口）。放进 shell:startup 即可开机自启，不需要管理员权限。
+' Start supervisor silently. Create a shortcut (.lnk) to this file in shell:startup (do not copy the .vbs itself).
 Set fso = CreateObject("Scripting.FileSystemObject")
 root = fso.GetParentFolderName(fso.GetParentFolderName(WScript.ScriptFullName))
 Set shell = CreateObject("WScript.Shell")

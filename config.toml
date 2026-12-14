@@ -53,7 +53,7 @@ llm = 80
 [guard.daily_budget]
 like = [0, 10]
 favorite = [0, 10]
-# 投币：接口要人机验证（-401 ga_data），脚本不自动过验证
+# 投币：API 易触发人机验证（-401 ga_data），默认改走浏览器 DOM（bili/coin_dom.py）
 coin = [0, 4]
 # 评论：走浏览器 DOM（API 那条路已被证明永远影子隐藏）。
 # 每天最多 10 条，但实际由 [speak].comment_chance 摇骰子决定，绝大多数轮次不发。
@@ -64,8 +64,8 @@ comment_like = [0, 10]
 dynamic = [0, 10]
 dm = [0, 30]
 
-# 硬上限：**任何情况下都不突破**。白名单的特殊请求可以跳过上面的日常预算，
-# 但永远受这里约束——防止你俩同时疯狂点单把号玩坏。
+# 硬上限：**任何情况下都不突破**。白名单管理员的特殊请求可以跳过上面的日常预算，
+# 但永远受这里约束——防止短时间高频点单触发风控。
 [guard.hard_limits]
 comment = 30
 like = 60
@@ -85,9 +85,8 @@ engage_gap_seconds = [20, 45]
 # 上面 daily_budget 只是天花板，不是每天必须花完的额度。
 like_chance = 0.55
 favorite_chance = 0.35
-# 注意：投币接口（/x/web-interface/coin/add）对这只号返回 -401「非法访问」，
-# 风控决策要求人机验证（ga_data）。脚本不自动过验证，所以上面 coin 预算先设 0；
-# 想试就把它改成 [0, 5]，失败会在日报里记「需要人机验证，跳过」。
+# 注意：纯 API 投币（/x/web-interface/coin/add）常返回 -401 人机验证（ga_data），
+# 因此投币默认改走浏览器点击（bili/coin_dom.py），每日预算由上方 [guard.daily_budget].coin 控制。
 
 [speak]
 # 每个时间段的「头」和「尾」各发一波；一波最多几条
@@ -138,14 +137,13 @@ only_questions = true
 enabled = true
 # 你的及格分（0 = 只要它自己觉得好就能发给你，混入它自己的内容）
 min_score_admin = 0.0
-# 及格分（宁缺毋滥：命中一个 1.5% 以上的兴趣组才发）
-# 判定「这条是你们的口味」的线：过了就只 @ 不互动；没过就当作它自己的口味，正常互动
+# 判定「这条是你的口味」的线：过了就只 @ 不互动；没过就当作它自己的口味，正常互动
 min_score_ours = 1.0
-# 判定「这是它自己的口味」的线（DeepSeek/大肥鱼/整活这类）
+# 判定「这是它自己的口味」的线（在 state/self_taste.json 中自定义兴趣标签）
 min_score_self = 1.5
 
 [seed]
-# 养推荐流：每天真播几条目标分区的视频，让 B 站推荐慢慢回到你们的兴趣区
+# 养推荐流：每天真播几条目标分区的视频，让 B 站推荐慢慢回到你的兴趣区
 enabled = true
 per_day = 3
 seconds = 25
@@ -189,7 +187,7 @@ reports = "reports"
 #   3. 工作区 .env 里的 BILI_PET_LLM_KEY=...
 
 [targets]
-# 白名单：只有这两个 UID 能收到私信 / 被 @。
+# 白名单：只有这一个管理员 UID 能收到私信 / 被 @ / 执行指令。
 # 真实值放在 secrets.toml 的 [targets]，这里是占位符（0 会启动失败）
 admin_uid = 0
 report_mail = ""

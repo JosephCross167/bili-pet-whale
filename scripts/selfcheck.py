@@ -122,7 +122,7 @@ def main() -> int:
         "bili.actions", "bili.at_mentions", "bili.client", "bili.coin_dom",
         "bili.commands", "bili.comment_dom", "bili.context", "bili.diary",
         "bili.dm", "bili.dyn_dom", "bili.feed", "bili.guard",
-        "bili.logs", "bili.mailer", "bili.mentions", "bili.mood", "bili.quiet",
+        "bili.logs", "bili.mailer", "bili.mentions", "bili.mood", "bili.personality", "bili.quiet",
         "bili.recall", "bili.replies", "bili.reply_dom", "bili.seed", "bili.store",
         "bili.video", "bili.voice", "bili.watch_video", "bili.watchdog", "bili.supervisor",
         "brain.attitude", "brain.comment", "brain.commands", "brain.profile", "brain.speak",

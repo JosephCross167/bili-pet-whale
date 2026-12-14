@@ -13,6 +13,7 @@ import time
 from bili import config as cfgmod
 from bili import guard
 from bili.logs import get
+from bili.store import atomic_write_json
 
 log = get("quiet")
 
@@ -44,7 +45,7 @@ def _load(cfg: cfgmod.Config) -> dict:
 
 def _save(cfg: cfgmod.Config, data: dict) -> None:
     try:
-        _state_path(cfg).write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        atomic_write_json(_state_path(cfg), data)
     except OSError as exc:
         log.warning("写沉默状态失败：%s", exc)
 
@@ -85,7 +86,9 @@ def remember(cfg: cfgmod.Config, *, uid: int, text: str, reason: str = "quiet") 
     _save(cfg, data)
     item = {"at": int(time.time()), "uid": int(uid), "text": text, "reason": reason}
     try:
-        with _outbox_path(cfg).open("a", encoding="utf-8") as fh:
+        outbox = _outbox_path(cfg)
+        outbox.parent.mkdir(parents=True, exist_ok=True)
+        with outbox.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(item, ensure_ascii=False) + "\n")
     except OSError as exc:
         log.warning("outbox 没写进去：%s", exc)

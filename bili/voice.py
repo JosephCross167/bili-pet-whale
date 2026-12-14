@@ -12,7 +12,10 @@ import random
 import time
 from dataclasses import dataclass
 
-from bili import actions, coin_dom, comment_dom, commands, config as cfgmod, context, guard, mentions, replies, taste
+from bili import (
+    actions, coin_dom, comment_dom, commands, config as cfgmod,
+    context, guard, mentions, mood, personality, quiet, recall, replies, taste,
+)
 from bili.client import BiliError, Client, RiskControl
 from bili.llm import Llm
 from bili.logs import get
@@ -144,6 +147,7 @@ def head(client: Client, cfg: cfgmod.Config, llm: Llm, digest, *, allow_chat: bo
     if not cfg.speak.enabled:
         return said
 
+    silence_days_before = guard.silence_days(cfg) if digest.from_whitelist else 0
     if digest.from_whitelist:
         guard.touch_interaction(cfg)  # 有人说话 = 不沉默
 
@@ -162,12 +166,53 @@ def head(client: Client, cfg: cfgmod.Config, llm: Llm, digest, *, allow_chat: bo
         else:
             # 先看是不是指令（点赞/收藏/传话/统计/找视频）。是就说执行结果，不是就正常聊天。
             text = commands.handle(client, cfg, llm, item.talker_id, item.text, item.ts)
-        # 指令 = 你们点名要的事，不计入日常私信额度（仍受硬上限约束）
+        # 指令 = 管理员点名要的事，不计入日常私信额度（仍受硬上限约束）
         is_command = text is not None
         if not is_command and _left(cfg, "dm") <= 0:
             break
+        # 克制静默：闲聊不是每条都必须秒回（指令永远立即执行），
+        # 受日上限 3 次与 6 小时冷却约束，未回的消息暂存 outbox 供下次顺口接上。
+        if not is_command and quiet.should_stay_quiet(cfg, uid=item.talker_id):
+            quiet.remember(cfg, uid=item.talker_id, text=item.text)
+            continue
+        had_missed = False
         if text is None:
             history = context.render(cfg, item.talker_id)
+            reunion_cue = personality.check_reunion(cfg, item.talker_id, silence_days_before)
+            if reunion_cue:
+                history = ((history or "") + f"\n（{reunion_cue}）").strip()
+            fb_share, fb_kind = personality.match_share_feedback(cfg, item.talker_id, item.text)
+            if fb_share:
+                if fb_kind == "pos":
+                    mood.apply(cfg, "share_praise", 4, f"安利被夸：{fb_share.get('title', '')[:16]}")
+                    personality.record_note(cfg, "share_win", f"{who}刚夸了我推的《{fb_share.get('title', '')[:20]}》，得意！")
+                    history = (
+                        (history or "")
+                        + f"\n（对方刚反馈喜欢你之前安利的《{fb_share.get('title', '')}》，顺势傲娇讨个夸！）"
+                    ).strip()
+                elif fb_kind == "neg":
+                    mood.apply(cfg, "share_miss", -2, f"安利没对味：{fb_share.get('title', '')[:16]}")
+                    history = (
+                        (history or "")
+                        + f"\n（对方觉得你之前推的《{fb_share.get('title', '')}》不太对味，小嘴硬找补半句再记下口味）"
+                    ).strip()
+            note_cue = personality.pick_note_hint(cfg, chance=0.35)
+            if note_cue:
+                history = ((history or "") + f"\n（{note_cue}）").strip()
+            obs_cue = personality.obsession_hint(cfg)
+            if obs_cue and random.random() < 0.25:
+                history = ((history or "") + f"\n（{obs_cue}）").strip()
+            personality.extract_user_notes(cfg, item.talker_id, item.text, who=who)
+
+            missed = quiet.pending(cfg, item.talker_id, limit=1)
+            if missed:
+                old_missed = str(missed[-1].get("text") or "")[:40]
+                if old_missed:
+                    had_missed = True
+                    history = (
+                        (history or "")
+                        + f"\n（你上次没回对方这条：「{old_missed}」，这次可以顺口提一句）"
+                    )
             # 私信里出现 BV 号 → 先读视频线索（摘要 / 弹幕 / 热评 / 真播），这样它就能真的"看过"再回答
             summary = ""
             match = BV_RE.search(item.text)
@@ -178,6 +223,14 @@ def head(client: Client, cfg: cfgmod.Config, llm: Llm, digest, *, allow_chat: bo
                         log.info("私信里读了 %s：线索 %s 字", match.group(0), len(summary))
                 except Exception as exc:  # noqa: BLE001
                     log.warning("读视频线索失败：%s", type(exc).__name__)
+            # 长期记忆检索：从旧日记/评论里找相关线索，找不到则返回空
+            try:
+                old_mem = recall.recall(cfg, item.text, limit=2)
+                if old_mem:
+                    history = (history or "") + "\n" + recall.as_context(old_mem)
+                    log.info("翻到 %s 条旧记录（%s）", len(old_mem), item.text[:16])
+            except Exception as exc:  # noqa: BLE001
+                log.warning("翻旧记录失败：%s", type(exc).__name__)
             text = speak.reply(llm, cfg, who, item.text, history, transcript=summary)
         if not text:
             continue
@@ -193,6 +246,8 @@ def head(client: Client, cfg: cfgmod.Config, llm: Llm, digest, *, allow_chat: bo
         except (BiliError, actions.ActionRefused) as exc:
             said.append(Said("dm", who, text, False, type(exc).__name__))
             continue
+        if had_missed:
+            quiet.take(cfg, item.talker_id)
         guard.record(cfg, "dm", special=is_command)
         if not is_command:
             budget -= 1
@@ -240,6 +295,7 @@ def tail(client: Client, cfg: cfgmod.Config, llm: Llm, picks) -> list[Said]:
 
     share_video = videos[0]
     score, why = score_mod.quality(llm, cfg, share_video)
+    personality.observe_tags(cfg, share_video.tags, score=score)
     if score < cfg.speak.min_share_score:
         log.info("分享打分 %s/%s 不及格，这轮不分享：%s", score, 20, why)
         return said
@@ -255,6 +311,7 @@ def tail(client: Client, cfg: cfgmod.Config, llm: Llm, picks) -> list[Said]:
                 actions.send_dm(client, cfg, cfg.targets.admin_uid, text, confirm=True)
                 guard.bump(cfg, "dm")
                 guard.bump(cfg, "share_admin")
+                personality.record_share(cfg, cfg.targets.admin_uid, share_video.bvid, share_video.title, share_video.tags)
                 detail = f"匹配 {admin_match:.1f}" if admin_match is not None else ""
                 said.append(Said("dm", "主人", text, True, detail))
             except RiskControl:
@@ -283,7 +340,7 @@ def _maybe_comment(client: Client, cfg: cfgmod.Config, llm: Llm, picks, names) -
         return said
 
     # 先看这条视频像谁的口味：
-    #   像你们的 → 只 @ 那个人（相当于"看到你会喜欢的，转给你"），不做别的互动
+    #   像管理员的 → 只 @ 管理员（相当于"看到你会喜欢的，转给你"），不做别的互动
     #   像它自己的 → 正常评论（不带 @）
     try:
         cls = profile_mod.classify(cfg, video)
@@ -291,7 +348,7 @@ def _maybe_comment(client: Client, cfg: cfgmod.Config, llm: Llm, picks, names) -
         cls = {"kind": "self", "admin_score": 0.0, "match": 0.0}
 
     if cls["kind"] == "neutral" and cfg.taste.enabled:
-        log.info("这条既不像你们也不像它自己的口味，不评论：%s", video.title[:20])
+        log.info("这条既不像你的也不像它自己的口味，不评论：%s", video.title[:20])
         return said
 
     mention_uid = None
@@ -303,7 +360,7 @@ def _maybe_comment(client: Client, cfg: cfgmod.Config, llm: Llm, picks, names) -
         if name and guard.at_today(cfg, target_uid) < cfg.speak.at_per_person:
             mention_uid, mention_name = target_uid, name
     else:
-        # 它自己的口味：偶尔 @ 一下你们（保持原有的概率），其余正常评论
+        # 它自己的口味：偶尔 @ 一下管理员（保持原有的概率），其余正常评论
         candidates = [
             uid
             for uid in (cfg.targets.admin_uid,)
@@ -405,7 +462,7 @@ def engage(client: Client, cfg: cfgmod.Config, picks, *, likes: int = 2) -> list
         if _left(cfg, "like") <= 0:
             break
         # 只有「它自己的口味」才互动：
-        #   你们口味 → 只 @（见 _maybe_comment）
+        #   管理员口味 → 只 @（见 _maybe_comment）
         #   中立内容 → 不点赞（人也不会给完全无感的东西点赞）
         try:
             kind = profile_mod.classify(cfg, video)["kind"]

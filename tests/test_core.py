@@ -3,10 +3,12 @@
 跑法：.venv\\Scripts\\python.exe -m unittest discover -s tests -v
 """
 
+import atexit
 import dataclasses
 import json
 import random
 import pathlib
+import shutil
 import tempfile
 import time
 import unittest
@@ -14,14 +16,27 @@ from datetime import datetime
 from unittest import mock
 
 import runner
-from bili import at_mentions, commands, config, diary, guard, mentions, mood, quiet, quota, recall
+from bili import actions, at_mentions, commands, config, diary, dm, guard, mentions, mood, personality, quiet, quota, recall, voice
+from bili.video import Video
 from brain import attitude
 from brain import profile as profile_mod
+
+
+_TEMP_DIRS: list[pathlib.Path] = []
+
+
+def _cleanup_temp_dirs() -> None:
+    for path in _TEMP_DIRS:
+        shutil.rmtree(path, ignore_errors=True)
+
+
+atexit.register(_cleanup_temp_dirs)
 
 
 def temp_cfg():
     """复制一份真实配置到临时目录并注入测试占位 secrets，不依赖本机 secrets.toml。"""
     tmp = pathlib.Path(tempfile.mkdtemp(prefix="bili-test-"))
+    _TEMP_DIRS.append(tmp)
     (tmp / "config.toml").write_text(
         (config.ROOT / "config.toml").read_text(encoding="utf-8"),
         encoding="utf-8",
@@ -108,7 +123,7 @@ class TestAttitude(unittest.TestCase):
         self.assertIn(attitude.BARGAIN, actions)
 
 
-
+class TestHardLimits(unittest.TestCase):
     """白名单的特殊请求不受日常预算限制，但永远受硬上限约束。"""
 
     def test_special_bypasses_daily_budget(self):
@@ -406,6 +421,127 @@ class TestDiary(unittest.TestCase):
         self.assertFalse(diary.can_retry(cfg))
         diary.note_success(cfg)
         self.assertTrue(diary.can_retry(cfg))
+
+    def test_post_dynamic_preserves_diary_length_up_to_400(self):
+        cfg = temp_cfg()
+        captured: dict = {}
+
+        class FakeSigner:
+            def sign(self, params):
+                return dict(params)
+
+        class FakeClient:
+            csrf = "fake_csrf"
+
+            def signer(self):
+                return FakeSigner()
+
+        long_text = "测" * 280
+        with mock.patch.object(actions, "_post", side_effect=lambda c, cfg, url, **kw: captured.update(kw) or {"code": 0}):
+            actions.post_dynamic(FakeClient(), cfg, text=long_text, confirm=True)
+        sent = captured["json_body"]["dyn_req"]["content"]["contents"][0]["raw_text"]
+        self.assertEqual(len(sent), 280)
+
+
+class TestVoiceMemoryAndQuiet(unittest.TestCase):
+    def test_voice_head_defers_to_quiet_outbox_when_triggered(self):
+        cfg = temp_cfg()
+        msg = dm.Incoming(
+            talker_id=cfg.targets.admin_uid,
+            sender_uid=cfg.targets.admin_uid,
+            msg_type=1,
+            text="今天好累呀",
+            ts=1700000000,
+        )
+        digest = dm.Digest(from_whitelist=[msg], from_strangers=[], limit_notice=False)
+        with mock.patch.object(voice, "_names", return_value={cfg.targets.admin_uid: "主人"}), \
+             mock.patch.object(quiet, "should_stay_quiet", return_value=True), \
+             mock.patch.object(actions, "send_dm") as send_mock:
+            said = voice.head(None, cfg, None, digest, allow_chat=False)
+        self.assertEqual(said, [])
+        send_mock.assert_not_called()
+        pending = quiet.pending(cfg, cfg.targets.admin_uid)
+        self.assertEqual(len(pending), 1)
+        self.assertEqual(pending[0]["text"], "今天好累呀")
+
+    def test_voice_head_injects_recall_and_consumes_quiet_outbox(self):
+        cfg = temp_cfg()
+        old_ts = int(time.time()) - 3 * 86400
+        diary.record(cfg, "今天试着用 Python 写了个小工具", kind="note", at=old_ts)
+        quiet.remember(cfg, uid=cfg.targets.admin_uid, text="昨晚忘记说晚安了")
+        msg = dm.Incoming(
+            talker_id=cfg.targets.admin_uid,
+            sender_uid=cfg.targets.admin_uid,
+            msg_type=1,
+            text="上次那个 Python 小工具怎么样",
+            ts=1700000001,
+        )
+        digest = dm.Digest(from_whitelist=[msg], from_strangers=[], limit_notice=False)
+        seen_history: list[str] = []
+
+        def fake_reply(llm, cfg, who, text, history="", transcript=""):
+            seen_history.append(history)
+            return "嗯，还挺顺手的～"
+
+        with mock.patch.object(voice, "_names", return_value={cfg.targets.admin_uid: "主人"}), \
+             mock.patch.object(quiet, "should_stay_quiet", return_value=False), \
+             mock.patch.object(voice, "_before_send"), \
+             mock.patch.object(voice.speak, "reply", side_effect=fake_reply), \
+             mock.patch.object(actions, "send_dm", return_value={"code": 0}):
+            said = voice.head(None, cfg, None, digest, allow_chat=False)
+        self.assertEqual(len(said), 1)
+        self.assertTrue(said[0].ok)
+        self.assertIn("Python", seen_history[0])
+        self.assertIn("昨晚忘记说晚安了", seen_history[0])
+        self.assertEqual(quiet.pending(cfg, cfg.targets.admin_uid), [])
+
+
+class TestPersonalityAndDiaryRotation(unittest.TestCase):
+    def test_notes_extract_and_ttl(self):
+        cfg = temp_cfg()
+        added = personality.extract_user_notes(cfg, cfg.targets.admin_uid, "你是不是又胖了？", who="主人")
+        self.assertIn("grudge_fat", added)
+        hint = personality.pick_note_hint(cfg, chance=1.0, rng=random.Random(1))
+        self.assertIn("鲸脂", hint)
+        self.assertEqual(personality.active_notes(cfg, now=time.time() + 49 * 3600), [])
+
+    def test_circadian_hint_windows(self):
+        self.assertIn("清早", personality.circadian_hint(moment=datetime(2026, 12, 14, 7, 30)))
+        self.assertIn("午后", personality.circadian_hint(moment=datetime(2026, 12, 14, 14, 30)))
+        self.assertIn("晚", personality.circadian_hint(moment=datetime(2026, 12, 14, 23, 0)))
+        self.assertEqual(personality.circadian_hint(moment=datetime(2026, 12, 14, 19, 30)), "")
+
+    def test_obsession_promotes_and_boosts_self_score(self):
+        cfg = temp_cfg()
+        day1 = time.time() - 86400
+        day2 = time.time()
+        self.assertIsNone(personality.observe_tags(cfg, ["手工修复", "搞笑"], score=15, now=day1))
+        obs = personality.observe_tags(cfg, ["手工修复"], score=16, now=day2)
+        self.assertIsNotNone(obs)
+        self.assertEqual(obs["tag"], "手工修复")
+        v = Video(bvid="BV1xx411c7mD", title="t", tags=["手工修复"])
+        self.assertGreater(profile_mod.self_score(cfg, v), 0.0)
+
+    def test_share_feedback_and_reunion_one_shot(self):
+        cfg = temp_cfg()
+        uid = cfg.targets.admin_uid
+        personality.record_share(cfg, uid, "BV1xx411c7mD", "手工修复视频", ["手工修复"])
+        item, kind = personality.match_share_feedback(cfg, uid, "刚看了，不错")
+        self.assertEqual(kind, "pos")
+        self.assertEqual(item["bvid"], "BV1xx411c7mD")
+        self.assertEqual(personality.match_share_feedback(cfg, uid, "确实好看"), (None, ""))
+
+        cue = personality.check_reunion(cfg, uid, 4)
+        self.assertIn("4 天", cue)
+        self.assertEqual(personality.check_reunion(cfg, uid, 4), "")
+
+    def test_diary_direction_rotation(self):
+        cfg = temp_cfg()
+        diary._record_direction(cfg, "roast")
+        diary._record_direction(cfg, "cozy")
+        diary._record_direction(cfg, "whimsy")
+        key, _ = diary._pick_direction(cfg, random.Random(2), has_talk=True)
+        self.assertNotIn(key, ("roast", "cozy", "whimsy"))
 
 
 if __name__ == "__main__":
