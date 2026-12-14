@@ -29,7 +29,7 @@ from pathlib import Path
 
 from bili import config as cfgmod
 from bili import (
-    actions, at_mentions, comment_dom, dm, feed, guard, mailer,
+    actions, at_mentions, comment_dom, diary, dm, feed, guard, mailer,
     mentions, reply_dom, replies, seed, taste, video, voice, watch,
 )
 from bili.client import API, BiliError, Client, NetworkProblem, NotLoggedIn, RiskControl
@@ -225,6 +225,28 @@ def _report_section(
     lines += _comment_block(pending_comments or [])
     lines += _pause_block(cfg)
     return "\n".join(lines).rstrip()
+
+
+def _diary_from_round(
+    cfg: cfgmod.Config,
+    *,
+    picks: list[select.Pick],
+    said: list["voice.Said"],
+) -> None:
+    """把这一轮真发生的事记进日记——晚上写动态时这就是素材。"""
+    stamp = datetime.now().timestamp()
+    seen = [p.video.title for p in picks if getattr(p.video, "title", "")]
+    if seen:
+        diary.record(cfg, "刷到：" + "、".join(t[:20] for t in seen[:4]), kind="watch", at=stamp)
+    for item in said[:5]:
+        if not item.ok:
+            continue
+        if item.kind == "dm":
+            diary.record(cfg, f"跟{item.target}说：「{item.text[:40]}」", kind="talk", at=stamp)
+        elif item.kind in ("like", "coin", "favorite"):
+            diary.record(cfg, f"给《{item.text}》{item.kind}", kind="action", at=stamp)
+        elif item.kind == "comment":
+            diary.record(cfg, f"在《{item.text[:20]}》下面留了句话", kind="comment", at=stamp)
 
 
 def _mail_slot(now: datetime) -> str | None:
@@ -509,6 +531,11 @@ def run(
         guard.mark_seen(cfg, [v.bvid for v in pool])
         log.info("日报已写：%s", report_path)
 
+        try:
+            _diary_from_round(cfg, picks=picks, said=said)
+        except Exception as exc:  # noqa: BLE001 - 日记记不上不该毁掉这一轮
+            log.warning("日记记录失败：%s", type(exc).__name__)
+
         if send_mail:
             slot = _claim_mail_slot(cfg)
             if slot is None:
@@ -604,6 +631,7 @@ def daemon(cfg: cfgmod.Config, *, use_ai: bool, use_say: bool, send_mail: bool) 
     last_reply = -1.0e9
     last_seed = -1.0e9
     last_at = -1.0e9
+    last_diary = diary.last_publish_at(cfg) or 0.0
     beat = {"at": time.monotonic()}
     threading.Thread(
         target=_watch_daemon, args=(cfg, beat), name="watchdog", daemon=True
@@ -685,6 +713,24 @@ def daemon(cfg: cfgmod.Config, *, use_ai: bool, use_say: bool, send_mail: bool) 
                         log.exception("评论节拍异常：%s", type(exc).__name__)
                 else:
                     log.info("评论节拍到点但当前 %s 点（或未启用发言），跳过", hour)
+
+            # 晚上写一条日记动态：22 点之后一天一条
+            if (
+                use_ai and use_say and hour >= 22
+                and time.time() - last_diary >= 1800
+                and diary.can_retry(cfg)
+            ):
+                if int(guard.daily(cfg)["counts"].get("diary", 0)) < 1:
+                    wrote = 0
+                    try:
+                        wrote = diary.publish(cfg, client, Llm(cfg), confirm=True)
+                    except Exception as exc:  # noqa: BLE001
+                        log.exception("写日记异常：%s", type(exc).__name__)
+                    if wrote:
+                        last_diary = time.time()
+                        diary.note_success(cfg)
+                    else:
+                        diary.note_failure(cfg)
 
             interval = cfg.daemon.main_interval_minutes * 60
             if now - last_round >= interval:

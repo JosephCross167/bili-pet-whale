@@ -14,7 +14,7 @@ from datetime import datetime
 from unittest import mock
 
 import runner
-from bili import at_mentions, commands, config, guard, mentions, mood, quota
+from bili import at_mentions, commands, config, diary, guard, mentions, mood, quiet, quota, recall
 from brain import attitude
 from brain import profile as profile_mod
 
@@ -369,6 +369,43 @@ class TestWatchIntent(unittest.TestCase):
         self.assertEqual(
             at_mentions.alias_uid(cfg, "帮我在楼中楼@主人"), cfg.targets.admin_uid
         )
+
+
+class TestRecallAndQuiet(unittest.TestCase):
+    def test_recall_skips_recent_and_watch_entries(self):
+        cfg = temp_cfg()
+        old_ts = int(time.time()) - 3 * 86400
+        now_ts = int(time.time()) - 60
+        diary.record(cfg, "刷到：无关视频", kind="watch", at=old_ts)
+        diary.record(cfg, "今天试着用 Python 写了个小工具", kind="note", at=old_ts)
+        diary.record(cfg, "刚才也在写 Python 工具", kind="note", at=now_ts)
+
+        hits = recall.recall(cfg, "上次那个 Python 小工具怎么样", limit=2)
+        self.assertEqual(len(hits), 1)
+        self.assertIn("Python", hits[0]["text"])
+        self.assertIn("日记", recall.as_context(hits))
+
+    def test_quiet_outbox_roundtrip_and_daily_cap(self):
+        cfg = temp_cfg()
+        quiet.remember(cfg, uid=cfg.targets.admin_uid, text="晚上记得早点睡")
+        items = quiet.pending(cfg, uid=cfg.targets.admin_uid)
+        self.assertEqual(len(items), 1)
+        taken = quiet.take(cfg, cfg.targets.admin_uid)
+        self.assertEqual(taken["text"], "晚上记得早点睡")
+        self.assertEqual(quiet.pending(cfg, uid=cfg.targets.admin_uid), [])
+
+
+class TestDiary(unittest.TestCase):
+    def test_record_and_retry_backoff(self):
+        cfg = temp_cfg()
+        diary.record(cfg, "看到一条有意思的手工视频", kind="note", at=1700000000)
+        items = diary.entries(cfg)
+        self.assertEqual(len(items), 1)
+        self.assertTrue(diary.can_retry(cfg))
+        diary.note_failure(cfg)
+        self.assertFalse(diary.can_retry(cfg))
+        diary.note_success(cfg)
+        self.assertTrue(diary.can_retry(cfg))
 
 
 if __name__ == "__main__":
