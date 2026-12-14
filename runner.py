@@ -95,7 +95,7 @@ def _special_line(cfg: cfgmod.Config) -> str:
         if used:
             parts.append(f"{kind} {used}")
     if not parts:
-        return "- 特批（你们点名要做的）：今天没有"
+        return "- 特批（你点名要做的）：今天没有"
     return "- 特批（不计入日常额度）：" + "、".join(parts)
 
 
@@ -123,7 +123,7 @@ def _daily_summary(cfg: cfgmod.Config) -> str:
         for kind in ("like", "favorite", "dm", "comment", "coin")
         if n(f"special_{kind}")
     ]
-    lines.append("- 特批（你们点名要的）：" + ("、".join(specials) if specials else "没有"))
+    lines.append("- 特批（你点名要的）：" + ("、".join(specials) if specials else "没有"))
 
     try:
         from bili import mood
@@ -171,7 +171,7 @@ def _report_section(
                 from brain import profile as profile_mod
 
                 info = profile_mod.classify(cfg, video)
-                kind = {"ours": "你们的", "self": "它自己", "neutral": "中立"}.get(info["kind"], info["kind"])
+                kind = {"ours": "你的", "self": "它自己", "neutral": "中立"}.get(info["kind"], info["kind"])
                 match = info["match"]
             except Exception:  # noqa: BLE001
                 pass
@@ -340,7 +340,7 @@ def _replies_block(items: list[dict]) -> list[str]:
         return []
     out = ["## 谁评论了你", ""]
     for item in items[:15]:
-        tag = "（你们）" if item.get("whitelisted") else "（陌生人，只记录）"
+        tag = "（主人）" if item.get("whitelisted") else "（陌生人，只记录）"
         out.append(f"- {item.get('name')}{tag}：「{item.get('text', '')[:50]}」")
     out.append("")
     return out
@@ -356,7 +356,7 @@ def _dm_block(cfg: cfgmod.Config, digest: dm.Digest | None) -> list[str]:
         if digest.limit_notice:
             out += [
                 "> ⚠ B 站提示：「对方主动回复或关注你前，最多发送 1 条消息」。",
-                "> 也就是说在你们回复或关注它之前，它只能发**一条**私信。回复一次即可解锁。",
+                "> 也就是说在你回复或关注它之前，它只能发**一条**私信。回复一次即可解锁。",
                 "",
             ]
         return out
@@ -380,7 +380,7 @@ def _dm_block(cfg: cfgmod.Config, digest: dm.Digest | None) -> list[str]:
     if digest.limit_notice:
         out += [
             "> ⚠ B 站提示：「对方主动回复或关注你前，最多发送 1 条消息」。",
-            "> 也就是说在你们回复或关注它之前，它只能发**一条**私信。回复一次即可解锁。",
+            "> 也就是说在你回复或关注它之前，它只能发**一条**私信。回复一次即可解锁。",
             "",
         ]
     return out
@@ -714,9 +714,12 @@ def daemon(cfg: cfgmod.Config, *, use_ai: bool, use_say: bool, send_mail: bool) 
                 else:
                     log.info("评论节拍到点但当前 %s 点（或未启用发言），跳过", hour)
 
-            # 晚上写一条日记动态：22 点之后一天一条
+            # 晚上写一条日记动态：22 点之后一天一条（受暂停、熔断与动态预算约束）
             if (
                 use_ai and use_say and hour >= 22
+                and not guard.is_paused(cfg)
+                and not guard.breaker_reason(cfg)
+                and guard.budget_left(cfg, "dynamic") > 0
                 and time.time() - last_diary >= 1800
                 and diary.can_retry(cfg)
             ):

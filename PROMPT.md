@@ -1,6 +1,6 @@
-# 懒人部署：把下面这段直接丢给 DSH
+# 懒人部署：把下面这段直接丢给 AI 编程助手
 
-不用自己敲命令。把**整段**复制给你的 AI 助手（DSH / Claude Code / Cursor 都行），它会一步步问你、然后装好。
+不用自己敲命令。把**整段**复制给你的 AI 助手（Codex / Claude Code / Cursor 等都行），它会一步步问你、然后装好。
 
 ---
 
@@ -25,7 +25,7 @@
    - 视频归属（我的 / 它自己的 / 中立）判断对不对
    - 有没有明显跑偏
 8. 我确认后再启动常驻：`python runner.py --daemon`，
-   并帮我配开机自启（scripts/install-task.ps1，需要管理员权限；没权限就用 start-supervisor.vbs）。
+   并帮我配开机自启（scripts/install-task.ps1，需要管理员权限；没权限就在 shell:startup 创建指向 scripts/start-supervisor.vbs 的快捷方式 .lnk，不要直接复制 .vbs 本体）。
 
 约束：
 - 不要修改 README 里写的"安全边界"（白名单、额度、暂停熔断）。

@@ -41,7 +41,7 @@ MENTION_TARGET = (
 aid = (client.get_payload(f"{API}/x/web-interface/view", {"bvid": BV}).get("data") or {}).get("aid")
 check("准备：拿到 aid", bool(aid), str(aid))
 
-created: list[int] = []
+created: list[tuple[int, str]] = []
 
 
 def state_of(rpid: int) -> int | None:
@@ -52,24 +52,19 @@ def state_of(rpid: int) -> int | None:
     return ((q.get("data") or {}).get("root") or {}).get("state")
 
 
-def delete(rpid: int, root: int | None = None) -> bool:
-    r = client.session.post(
-        f"{API}/x/v2/reply/action",
-        data={"oid": aid, "type": 1, "rpid": rpid, "root": root or rpid, "action": 0, "csrf": client.csrf},
-        headers={"Referer": "https://www.bilibili.com/"},
-        timeout=20,
-    )
-    try:
-        return r.json().get("code") == 0
-    except Exception:  # noqa: BLE001
-        return False
+def delete(rpid: int, text: str, root: int | None = None) -> bool:
+    if root:
+        res = comment_dom.delete(cfg, bvid=BV, text_snippet=text, rpid=rpid, client=client, aid=aid)
+    else:
+        res = comment_dom.delete(cfg, bvid=BV, text_snippet=text)
+    return res.ok
 
 
 # 1. 普通评论
 res1 = comment_dom.post(cfg, bvid=BV, message="（QA 测试）普通评论，测完删除", sync_dynamic=False, watch_seconds=0)
 check("发普通评论", res1.ok and bool(res1.rpid), f"rpid={res1.rpid} {res1.reason}")
 if res1.ok and res1.rpid:
-    created.append(res1.rpid)
+    created.append((res1.rpid, "普通评论，测完删除"))
     time.sleep(2)
     st = state_of(res1.rpid)
     check("普通评论可见", st == 0, f"state={st}")
@@ -82,7 +77,7 @@ if MENTION_TARGET:
     )
     check("发带@评论", res2.ok and bool(res2.rpid), f"rpid={res2.rpid} {res2.reason}")
     if res2.ok and res2.rpid:
-        created.append(res2.rpid)
+        created.append((res2.rpid, "带@评论，测完删除"))
         time.sleep(2)
         st = state_of(res2.rpid)
         q = client.get_payload(
@@ -95,11 +90,11 @@ if MENTION_TARGET:
 
 # 3. 楼中楼：在普通评论下面回一条
 if created:
-    root_rpid = created[0]
+    root_rpid = created[0][0]
     res3 = reply_dom.reply(cfg, bvid=BV, target_rpid=root_rpid, text="（QA 测试）楼中楼回复")
     check("楼中楼回复", res3.ok, f"rpid={res3.rpid} {res3.reason}")
     if res3.ok and res3.rpid:
-        created.append(res3.rpid)
+        created.append((res3.rpid, "楼中楼回复"))
         time.sleep(2)
         check("楼中楼可见", state_of(res3.rpid) == 0, f"state={state_of(res3.rpid)}")
 
@@ -139,8 +134,8 @@ except Exception as exc:  # noqa: BLE001
 
 # 7. 清理评论
 deleted = 0
-for rpid in reversed(created):
-    ok = delete(rpid, root=created[0] if rpid != created[0] else None)
+for rpid, snippet in reversed(created):
+    ok = delete(rpid, snippet, root=created[0][0] if rpid != created[0][0] else None)
     if ok:
         deleted += 1
     time.sleep(1)
@@ -148,7 +143,7 @@ check("清理测试评论", deleted > 0, f"删除请求成功 {deleted}/{len(cre
 
 # 复查
 time.sleep(3)
-left = [r for r in created if state_of(r) is not None]
+left = [rpid for rpid, _ in created if state_of(rpid) is not None]
 check("复查：无残留", len(left) == 0, f"残留 rpid={left}")
 
 print(f"{'用例':<28}结果")

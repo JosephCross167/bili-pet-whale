@@ -116,7 +116,7 @@ def matched(profile: dict, video: Video, *, cfg=None, uid: int | None = None, li
     return [name for name, _ in hits[:limit]]
 
 
-# 这些组太泛，不能用来判断「这是谁的口味」——否则一条 AI 视频带个「搞笑」就算你们的了
+# 这些组太泛，不能用来判断「这是谁的口味」——否则一条 AI 视频带个「搞笑」就算你的了
 GENERIC_GROUPS = {
     "可爱", "搞笑", "动画", "二次元", "娱乐", "抽象", "必剪创作",
     "动画短片", "动画种草激励计划", "原创", "翻唱",
@@ -168,7 +168,7 @@ def classify(cfg, video) -> dict:
 
 
 def self_score(cfg, video) -> float:
-    """它自己觉得多有意思（DeepSeek/大肥鱼/整活这类，手工设的）。"""
+    """它自己觉得多有意思（技术/科普/整活这类，在 state/self_taste.json 手工设的）。"""
     from bili.store import read_json
 
     data = read_json(cfg.paths.state / "self_taste.json", {}) or {}

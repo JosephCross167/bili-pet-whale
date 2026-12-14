@@ -19,6 +19,7 @@ from bili import actions, guard
 from bili import config as cfgmod
 from bili.llm import Llm, LlmError
 from bili.logs import get
+from bili.store import atomic_write_json
 
 log = get("diary")
 
@@ -87,12 +88,7 @@ def last_publish_at(cfg: cfgmod.Config) -> float:
 
 
 def _mark_published(cfg: cfgmod.Config, dyn_id: int = 0) -> None:
-    path = _last_path(cfg)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        json.dumps({"at": time.time(), "dyn_id": dyn_id}, ensure_ascii=False),
-        encoding="utf-8",
-    )
+    atomic_write_json(_last_path(cfg), {"at": time.time(), "dyn_id": dyn_id})
 
 
 def _retry_path(cfg: cfgmod.Config) -> Path:
@@ -161,11 +157,7 @@ def note_failure(cfg: cfgmod.Config) -> None:
     fails += 1
     wait = min(RETRY_BASE * (2 ** (fails - 1)), RETRY_MAX)
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(
-            json.dumps({"fails": fails, "next_at": time.time() + wait}, ensure_ascii=False),
-            encoding="utf-8",
-        )
+        atomic_write_json(path, {"fails": fails, "next_at": time.time() + wait})
     except OSError:
         pass
     log.info("日记失败第 %d 次，%d 分钟后再试", fails, wait // 60)

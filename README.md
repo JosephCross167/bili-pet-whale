@@ -14,7 +14,7 @@ Rather than acting as a bulk growth-hacking or auto-task script, `bili-pet-whale
 ## Key Capabilities
 
 - **Decoupled Cognition & Execution**: Separates platform protocol, rate limits, and hard guardrails (`bili/`) from LLM reasoning, scoring, and persona rendering (`brain/`). Every irreversible write passes allowlist, quota, and explicit `confirm=True` checks.
-- **Hybrid HTTP + Playwright DOM Layer**: Uses lightweight HTTP requests with a custom WBI signer (`bili/wbi.py`) for read endpoints, while routing operations affected by API shadow-hiding or verification gates (top-level comments, real `@` mention nodes, coin gifting, comment deletion, image dynamics) through system Microsoft Edge via Playwright—with video playback downgraded to 360P to save bandwidth.
+- **Hybrid HTTP + Playwright DOM Layer**: Uses lightweight HTTP requests with a custom WBI signer (`bili/wbi.py`) for read endpoints, while routing operations affected by API shadow-hiding or verification gates (top-level comments, real `@` mention nodes, coin gifting, comment deletion, optional image dynamics) through system Microsoft Edge via Playwright—with video playback downgraded to 360P to save bandwidth.
 - **Independent Pacing & Long-Term Memory**: Decouples main recommendation cycles, commenting intervals, sub-reply polling, `@` notification handling, and feed seeding (`bili/seed.py`) with randomized jitter. Includes zero-dependency 2-gram memory recall (`bili/recall.py`), bounded non-instant reply pacing (`bili/quiet.py`), and first-person daily diary posts (`bili/diary.py`).
 - **Self-Healing Daemon & Observability**: Includes a `faulthandler`-backed hang detector that dumps stack traces before exit, `watchdog.py` / `supervisor.py` auto-restart wrappers, noon/night email slot deduplication, offline/scenario QA harnesses, and a single-command diagnostic script (`scripts/selfcheck.py`).
 
@@ -99,7 +99,7 @@ notepad secrets.toml
 | [`config.toml`](config.toml) | Budgets, probabilities, intervals, and scoring thresholds |
 | `state/self_taste.json` | Optional tag-weight map (`{"tokens": {"tag": weight}}`) for autonomous interests |
 
-> Prefer AI-assisted setup? Copy the prompt in [`PROMPT.md`](PROMPT.md) to your coding agent. Day-to-day commands are documented in [`使用手册.md`](使用手册.md).
+> Prefer AI-assisted setup? Copy the prompt in [`PROMPT.md`](PROMPT.md) (Chinese) to your coding agent. Day-to-day commands are documented in [`使用手册.md`](使用手册.md) (Chinese).
 
 ---
 
@@ -109,7 +109,8 @@ notepad secrets.toml
 # Option A (Admin): Register boot startup + 10-minute Watchdog scheduled tasks
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install-task.ps1
 
-# Option B (Non-Admin): Place scripts\start-supervisor.vbs into shell:startup
+# Option B (Non-Admin): Create a shortcut (.lnk) to scripts\start-supervisor.vbs in shell:startup
+# (Do not copy the .vbs file itself, as it resolves the project root relative to its own path.)
 # Gracefully stop the running daemon:
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\stop-daemon.ps1
 
@@ -125,15 +126,15 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\tail-log.ps1
 The core unit tests and offline QA harnesses run in isolated temporary directories without requiring `secrets.toml` or network access, and are verified on both Ubuntu and Windows via GitHub Actions:
 
 ```powershell
-# Unit tests (38 cases)
+# Unit tests (41 cases)
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 
 # Offline boundary QA (33 checks) and compound guardrail/scenario QA (12 checks)
 .\.venv\Scripts\python.exe scripts\qa_offline.py
 .\.venv\Scripts\python.exe scripts\qa_scenarios.py
 
-# (Optional) Live read-only API probe & end-to-end write QA (requires target BVID)
-.\.venv\Scripts\python.exe scripts\qa_online.py <BVID>
+# (Optional) Live read-only API probe ([BVID] optional) & end-to-end write QA (requires target BVID)
+.\.venv\Scripts\python.exe scripts\qa_online.py [BVID]
 .\.venv\Scripts\python.exe scripts\qa_write.py <BVID>
 ```
 

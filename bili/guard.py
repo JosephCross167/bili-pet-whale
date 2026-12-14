@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+import sys
 import time
 from dataclasses import dataclass
 from datetime import datetime
@@ -56,6 +57,9 @@ def jitter_seconds(cfg: cfgmod.Config, rng) -> int:
 
 # ---------------------------------------------------------------- 电源
 def on_ac_power() -> bool:
+    if sys.platform != "win32":
+        return True
+
     class PowerStatus(ctypes.Structure):
         _fields_ = [
             ("ACLineStatus", ctypes.c_ubyte),

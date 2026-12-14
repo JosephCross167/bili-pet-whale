@@ -6,14 +6,13 @@
 这个 supervisor 是一个常驻的小循环：每 5 分钟检查一次 daemon 是否还活着，
 死了就拉起来。它自己很轻（一次只读一个 json + 查一个 pid）。
 
-开机启动：把 `scripts/start-supervisor.vbs` 放进 shell:startup 即可，不需要管理员。
+开机启动：在 `shell:startup` 里创建指向 `scripts/start-supervisor.vbs` 的快捷方式（`.lnk`）即可，不需要管理员。
 """
 
 from __future__ import annotations
 
 import os
 import pathlib
-import subprocess
 import sys
 import time
 
@@ -22,6 +21,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from bili import config, guard, watchdog  # noqa: E402
+from bili.store import atomic_write_json  # noqa: E402
 
 CHECK_SECONDS = int(os.environ.get("BILI_SUPERVISOR_INTERVAL", "300"))
 
@@ -55,10 +55,7 @@ def main() -> int:
         try:
             # 写心跳：它自己死了，下一次启动能看出最后活着的时间
             try:
-                import json as _json
-
-                atomic_write_json = _json.dumps({"pid": os.getpid(), "at": time.time()}, ensure_ascii=False)
-                beat_path.write_text(atomic_write_json, encoding="utf-8")
+                atomic_write_json(beat_path, {"pid": os.getpid(), "at": time.time()})
             except Exception:  # noqa: BLE001
                 pass
 
